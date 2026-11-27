@@ -91,3 +91,13 @@ the player behave as if the card delivered that many MB/s (Xemu's own SD
 reads are instant). `--fragment N` splits the file into about N+1 pieces on
 the card. Only one Xemu runs at a time: several starting together collide on
 Xemu's shared `mega65-template.cfg`.
+
+## A Tribute to the Juggler
+
+A big thank you to Eric Graham, whose groundbreaking Amiga Juggler, released in November 1986, inspired this project.
+
+Juggle65 was born in November 2026, exactly 40 years later, bringing the spirit of the original Juggler to the MEGA65.
+
+The Juggler's frames were 320×200, ray-traced at about an hour each. Juggle65 plays 320×200 frames at up to 60 a second.
+
+**40 years later, we're still juggling pixels.**
