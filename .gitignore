@@ -1,0 +1,18 @@
+# test output and encoded videos
+out/
+*.M65
+*.m65
+*.chunks
+*.PRG
+*.prg
+*.D81
+*.d81
+
+# Python
+__pycache__/
+*.pyc
+
+# generated from tests/testtune.asm
+tests/testtune.bin
+
+.DS_Store

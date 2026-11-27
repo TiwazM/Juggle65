@@ -1,0 +1,269 @@
+# M65V: design, format and measurements
+
+## What it had to do
+
+320×200 in 256 colours, lossless relative to the indexed frames, at least
+30 fps (ideally 50/60) on a stock MEGA65, streamed from the SD card at an
+assumed 2 MB/s, with PCM sound or a SID tune, a player in ACME, no custom
+core. Decode speed comes before compression ratio, and the encoder may be
+as slow as it likes.
+
+## What the hardware offers
+
+These facts come from the MEGA65 user guide and the mega65-core VHDL (`viciv.vhdl`,
+`gs4510.vhdl`, `sdcardio.vhdl`, Hyppo's `sdfat.asm`). They shaped everything below.
+
+* **SD card.** The card is driven in SPI x1 mode at 20 MHz, so **2 MB/s is the ceiling,
+  not a conservative figure**. The guide reports 1–1.7 MB/s for real cards. There is no
+  multi-sector read. There is one 512-byte sector buffer at `$FFD6E00`, and a normal
+  program may DMA from it once `$D689` bit 7 selects it. The controller sits idle
+  until the buffer has been copied out. `$D681-$D684` can be read back, so after one
+  Hyppo `readfile` they hold the absolute sector number of the file's first sector.
+* **DMAgic.** Fill costs 1 cycle per byte and copy 2, plus about 25 cycles for an
+  enhanced job list. It has per-job options for MB selection, **transparency** (bytes
+  equal to a value are not written) and skip rates. The modulo/rectangle mode is parsed
+  but not implemented in the core. Options persist through a chained list. Jobs cannot be
+  interrupted; audio DMA keeps running.
+* **VIC-IV full-colour text mode (FCM).** With 16-bit character numbers, each of the
+  40×25 cells points at a 64-byte 8×8 tile anywhere in chip RAM (tile number × 64).
+  If the tiles are laid out column by column, every 8-pixel strip is 1,600
+  contiguous bytes and every tile is 64 contiguous bytes. Two details matter: **pixel
+  `$00` is a background pixel** (colour `$D021`), and **pixel `$FF` takes its colour
+  from colour RAM**. The player sets `$D021 = 0` and every colour RAM byte to `$FF`,
+  so all 256 values show their own palette entry.
+* **Palettes.** There are four banks of 256. `$D070` chooses separately which bank is
+  shown and which one the `$D100-$D3FF` registers write to, so a new palette can be
+  loaded into the hidden bank and shown with a single register write. The registers
+  hold nybble-swapped values; bit 4 of red is a flag, so red has 7 bits. **`$D030`
+  bit 2 must be set**: when clear, colours 0–15 come from bank 3 (the fixed C64
+  colours) whatever bank is selected.
+* **Clocks.** The CPU's 40.5 MHz and the 27 MHz pixel clock come from one PLL. A PAL
+  frame (864×625 pixels) is exactly 810,000 CPU cycles and an NTSC frame (858×525)
+  exactly 675,675. **The vertical blank is therefore an exact clock.** The audio DMA
+  advances by `freq / 2^24` samples a CPU cycle, so it is locked to the same clock.
+* **Audio DMA.** There are four channels: 0/1 go left, 2/3 right, and each has a
+  volume for the opposite side. 8- or 16-bit signed samples are read from chip RAM,
+  looping over `[base, top)`, with only the low 16 bits of the address compared.
+* **Memory.** There is 384 KB of chip RAM. Banks 2–3 (the C65 ROM image) become RAM
+  after Hyppo's ROM write-enable call. Attic RAM (HyperRAM) is 8 MB but slow: a DMA
+  copy out of it costs about 16.5 cycles a byte, over 8× chip RAM. It would cost more
+  CPU than it saves, so the design does not use it.
+
+## Architecture
+
+```
+SD card ──SPI 20 MHz──> sector buffer ──DMA 512 B──> 128 KB stream ring (banks 2-3)
+                                                         │
+                         CPU parses op headers ──────────┤
+                                                         ▼
+                   DMAgic executes ops: fill / copy from ring / copy from the
+                   front buffer / masked copy / copy within the back buffer
+                                                         │
+                                                         ▼
+     back buffer (bank 4 or 5, 64000 B FCM tiles) ──flip in the raster IRQ──> screen
+     audio chunks ──DMA──> audio rings (bank 1) ──audio DMA──> DAC/HDMI
+```
+
+**Decoding is done by the DMAgic.** Literal pixels are copied from the stream ring by
+DMA at 2 cycles a byte. An entropy coder would need tens of CPU cycles a byte and could
+not keep up at 50/60 fps. The CPU only reads 1–4 header bytes per op and fills in a DMA
+job template. Every op works on a contiguous run of bytes in the column-major FCM
+layout, which suits linear DMA jobs: static backgrounds become long runs, letterbox bars
+cost nothing, and vertical motion is a constant offset.
+
+**Double buffering against frame N−2.** Frame N is decoded into the back buffer,
+which still holds frame N−2. Ops refer to that content (SKIP is free), to the front
+buffer, which holds frame N−1 (PREV/MOVE), and to the part of frame N already decoded
+(SELF). The encoder simulates both buffers exactly, so referencing N−2 costs nothing.
+
+**The master clock is the vertical blank.** The raster interrupt (line 254) adds the
+display's exact cycles per frame to a clock and flips when the next frame is due. If
+that frame is not decoded yet, the clock stops and the audio DMA frequency is set to 0.
+Both resume together, so sound and picture cannot drift apart. The encoder picks an
+audio rate whose DMA register value gives a rate within 1 ppm of a whole number of Hz
+(22050 is requested, 22018 is used) and resamples to it, so the audio cannot drift
+against the frame clock either. 30 and 60 fps are encoded at 29.97/59.94 and the player
+switches the display to NTSC. 25 and 50 fps are encoded for PAL.
+
+**Lossy step separate from the codec.** The quantiser (per-scene k-means palette,
+ordered dither, temporal stabilisation) is the only lossy part. Stabilisation keeps an
+8×8 tile or a pixel from the previous frame when that costs little colour error. Kept
+bytes are almost free to decode (SKIP/PREV), so this is the rate-control knob: if a
+frame would overflow the playback model's buffer at the chosen SD rate, the encoder
+re-quantises it with stronger stabilisation. Whatever indexed frames come out, the
+codec reproduces them exactly, and the encoder proves it by decoding its own output.
+
+## File format (version 1)
+
+Sector 0 is the header (all little-endian); the chunk stream starts at byte 512.
+
+| offset | size | field |
+|---|---|---|
+| `$00` | 4 | `"M65V"` |
+| `$04` | 1 | version (1) |
+| `$05` | 1 | flags: 1 audio, 2 stereo, 4 16-bit audio, 8 SID, `$10` checksums, `$20` NTSC display, `$40` PAL display |
+| `$06` | 2+2 | frame rate numerator / denominator |
+| `$0A` | 4 | frame count |
+| `$0E` | 4 | audio rate (Hz, informational) |
+| `$12` | 4 | audio DMA frequency register value (24 bit) |
+| `$16` | 1 | audio lead, in frames |
+| `$17` | 4 | stream length in bytes |
+| `$1B` | 4 | preroll bytes |
+| `$1F` | 2 | largest chunk body |
+| `$21` | 2+2+2+1+1+2 | SID load, init, play address, song, speed (0 = 50 Hz, 1 = 60 Hz), length |
+| `$2B` | 24 | title |
+| `$43` | 4+2+2 | one frame = `q + r/n` CPU cycles |
+
+A chunk is a type byte, a 2-byte body length (at most 8,192) and the body:
+
+| type | body |
+|---|---|
+| `$01` video | ops, ended by EXT END; a frame's cursor continues across its video chunks |
+| `$02` audio | samples (stereo: all left, then all right) for the frame `lead` frames ahead |
+| `$03` palette | 768 bytes: red, green, blue register values; shown with the next frame |
+| `$04` frame | end of frame; with checksums, two 32-bit sums of the frame buffer |
+| `$05` SID | tune data, copied to the load address in order |
+| `$FF` end | |
+
+Op header byte `OOOLLLLL`: L = 1–29 is the length, L = 30 means 30 + the next byte,
+and L = 31 means a 16-bit length follows. The cursor `p` starts at 0 for each frame.
+
+| op | args | effect | measured cost (cycles) |
+|---|---|---|---|
+| 0 SKIP | | `p += n` | 125 |
+| 1 LIT | n bytes | `back[p..] = data` (DMA from the ring) | 575 + 2n |
+| 2 FILL | value | `back[p..] = value` | 295 + n |
+| 3 PREV | | `back[p..] = front[p..]` | 295 + 2n |
+| 4 MOVE | d (s16) | `back[p..] = front[p+d..]` | 354 + 2n |
+| 5 MASK | t, n bytes | like LIT, but bytes equal to t are not written (DMA transparency) | 597 + 2n |
+| 6 SELF | d (u16) | `back[p..] = back[p−d..]`, n ≤ d | 354 + 2n |
+| 7 EXT | L = 0 | end of the ops in this chunk | |
+
+Ops longer than 1 KB run as 1 KB DMA pieces with the SD controller serviced in between,
+each further piece costing about 120 cycles. An SD sector costs about 1,600–2,000 cycles.
+
+## Encoder
+
+`m65v/encoder.py`. FFmpeg decodes, converts the frame rate and scales (`fit`, `fill`,
+`stretch`). A first pass finds scene cuts from coarse histograms and builds a k-means
+palette per scene (weighted RGB, sorted by luma, red reduced to 7 bits). The second pass
+quantises with a 64³ lookup table and 4×4 Bayer dither, then stabilises against the
+previous frame. The frame coder (`m65v/codec.py`) computes, with numpy, the run length
+of every op kind at every position: SKIP, PREV, FILL, the best 3 MOVE offsets from a
+search over vertical and 8-pixel horizontal shifts, and the best 3 SELF offsets. A
+greedy parse then picks the op with the best saving in `bytes + λ·cycles`. Literal runs
+broken by short skips are merged into MASK ops where that is cheaper, and λ is raised
+until the frame fits its decode budget. Rate control uses a leaky bucket of the ring's
+fill level at the chosen SD rate. `m65v/sim.py` then replays the stream against the
+player's timing (ring, SD rate, decode cost per chunk, vblank-aligned flips) and reports
+stalls and the lowest SD rate that plays without one. Finally `m65v/refdec.py`, which
+implements the player's exact semantics, decodes the file and every frame is compared
+with the quantiser's output.
+
+## Player
+
+`player/m65vplay.asm`, about 3,000 lines of ACME, 5 KB of code.
+
+* **Startup, while BASIC is still intact.** Hyppo `setname`/`findfile`/`openfile`/`readfile`
+  read sector 0 of the file and the header; `$D681` gives its absolute sector. The player
+  reads the MBR and each FAT32 boot sector itself to find the partition and cluster, then
+  follows the FAT chain to build up to 255 extents. Errors print a message and return to
+  BASIC.
+* **Takeover.** No MAP, `$01 = $35`, `$D030 = $04`, banks 2–3 write-enabled, own IRQ/NMI
+  vectors. The display is set to FCM 40×25 with 16-bit characters, two screen maps in
+  bank 1 and colour RAM `$00,$FF`, and to PAL or NTSC as the stream asks. Audio DMA
+  channels 0 and 2 get their rings (24 KB each) in bank 1.
+* **Streaming.** A sector read is issued and decoding continues. Whenever the decoder
+  polls (each op, each 1 KB DMA piece, every wait loop) and the controller is idle, one
+  DMA job copies the sector into the ring and the next read is issued, as long as the
+  ring has room. Chunks are decoded only once wholly in the ring and released when done.
+* **Frame handling.** The VIDEO, PALETTE and FRAME chunks of frame N wait until frame N−1
+  is on screen (the back buffer is then free). FRAME marks the frame ready and the raster
+  interrupt flips the screen map and the palette bank. Audio chunks are written ahead
+  without waiting.
+* **SID.** CIA 1 timer A calls the tune's play routine at 50 or 60 Hz. The tune runs with
+  base page `$00` and the player with `$5F00`, so the tune's zero page is its own. A tune
+  must fit in `$0400-$1FFF`, `$6000-$CFFF` or `$E000-$FFF9` (the encoder checks).
+* **Builds.** `VERIFY` checks every frame's checksum. `BENCH` writes a 16-byte record per
+  frame to attic RAM. `THROTTLE` emulates a card of a given speed in Xemu. `SDBENCH`
+  only streams the file and prints the speed.
+
+## Verification (Xemu, xemu-mcp build with R6-accurate CPU and DMA timing)
+
+| test | result |
+|---|---|
+| encoder self-check (all streams) | every frame identical after decoding the file |
+| codec unit tests | random noise, sparse changes, motion, fills, extreme λ: round-trip exact |
+| checksums on the MEGA65 side | 3085/3085 frames (50 fps clip), 899/899 (60 fps), 250/250 (25 fps): 0 mismatches |
+| screen output | screenshots at 5 points, including a palette switch: identical to the reference, pixel for pixel |
+| fragmented file | 121 extents: all frames exact |
+| audio rings | bytes written equal the stream's audio, mono 16-bit and stereo 8-bit, across wraps |
+| SID | play routine called exactly 100 times in 100 PAL frames |
+| real user path | MOUNT the D81, DLOAD, RUN: finds the video next to the image and plays |
+| missing file | prints "M65V: VIDEO FILE NOT FOUND IN THIS DIRECTORY", back to BASIC |
+
+## Benchmarks
+
+The test material is a 62-second capture of a 3D demo (720×480, 57 fps, stereo AAC),
+encoded with default settings.
+
+| stream | lossless ratio (video) | average rate | SD rate needed (model) |
+|---|---|---|---|
+| 25 fps, 10 s, 16-bit mono audio | 10.8 : 1 | 193 KB/s | 0.34 MB/s |
+| 50 fps, 62 s | 4.9 : 1 | 695 KB/s | 1.36 MB/s |
+| 59.94 fps, 15 s | 4.3 : 1 | 945 KB/s | 1.22 MB/s |
+
+**Decoding** (time from the back buffer becoming free to the frame being ready;
+2 CIA reads a frame):
+
+| stream | mean | 99th percentile | worst | frame time |
+|---|---|---|---|---|
+| 25 fps | 5.2 ms | — | 13.9 ms | 40 ms |
+| 50 fps | 4.7 ms | 6.7 ms | 8.9 ms | 20 ms |
+| 59.94 fps | 5.3 ms | — | 7.0 ms | 16.7 ms |
+
+**SD transfer** (`SDBENCH` build, the whole 42.9 MB file):
+
+| card | result |
+|---|---|
+| Xemu's instant card (the player's own cost) | 10.2 MB/s: about 2,000 CPU cycles a sector |
+| emulated 2.0 MB/s card | 1.80 MB/s: the controller waits while each sector is copied out |
+
+**Playback** (frames shown / vblanks on which a due frame was not ready):
+
+| stream | instant SD | 2.0 MB/s card | 1.5 MB/s card |
+|---|---|---|---|
+| 50 fps, 62 s | 3085 / 0 | 3085 / 0 | 3085 / 5 |
+| 59.94 fps, 15 s | | 899 / 0 | |
+| 25 fps, 10 s | 250 / 0 | 250 / 0 | |
+
+## Xemu notes (found while measuring)
+
+* Xemu's own SD reads are instant, so card speeds have to be emulated (`THROTTLE`).
+* Audio DMA in Xemu advances from the host's audio callback, not in emulated time. This
+  is one reason the vertical blank, not the audio position, is the master clock.
+* **Polling CIA 2's timer in a tight loop misbehaves in this Xemu build**: the program
+  slows down and the timer loses time. Two reads a frame are exact. The bench build
+  therefore reads it twice a frame and uses the raster counter for nothing.
+* The VIC-II raster counter (`$D012`) does not advance uniformly through the vertical
+  blank in Xemu, so it is no stopwatch either.
+* Xemu applies the `$D030` palette-ROM rule only to bank 0; the core applies it to every
+  bank.
+* Several Xemu instances starting at once collide on the shared
+  `mega65-template.cfg` (an error dialog); the harness runs one at a time.
+
+## Limits, and what to check on a real MEGA65
+
+* Real card throughput with this access pattern: run the `SDBENCH` build. Streams are
+  encoded for 2.0 MB/s by default (`--sd-rate`); a slower card needs a lower setting.
+* PAL/NTSC switching through `$D06F`, and the timing on non-standard cores (for
+  example a 720p HDMI build).
+* Sound has only been checked as data in Xemu: ring contents and register set-up.
+  Mono PCM uses channel 0 sent to both sides. A mono SID tune writes only the left SID
+  pair.
+* PSID only (no RSID or tunes that install their own interrupt), and illegal NMOS
+  opcodes will not run on the 45GS02.
+* The player takes over banks 2–3, so the machine needs a reset afterwards.
+* Full-screen motion that is not vertical or 8-pixel horizontal costs literal bytes.
+  A column-copy op (DMA skip rate 8) could handle any horizontal shift. The format keeps
+  room for it in the EXT op.

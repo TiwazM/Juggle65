@@ -1,0 +1,3127 @@
+; =============================================================================
+; M65VPLAY - player for M65V lossless video streams on a stock MEGA65
+;
+;   acme -f cbm -o m65vplay.prg [-DBENCH=1] [-DVERIFY=1] [-DTHROTTLE=n] m65vplay.asm
+;
+; The file name it opens is the zero-terminated string at `fname` (patched by
+; m65video.py).  The video file must sit in the SD card directory Hyppo is in
+; (normally the root, or the folder the current D81 was mounted from).
+;
+; How it works
+;   * Hyppo DOS finds and opens the file once.  The player then reads the
+;     partition table and FAT itself and turns the file into a list of
+;     contiguous sector runs ("extents").  From then on it reads sectors
+;     directly with the SD controller, in the background: issue a read, keep
+;     decoding, copy the 512 bytes out with one DMA job when the controller
+;     is idle again, issue the next read.
+;   * Sectors land in a 128 KB ring in banks 2-3 (ROM area, write-enabled).
+;   * The stream is a sequence of chunks.  Video chunks hold ops that the CPU
+;     parses and the DMAgic executes: fills, copies from the ring (literals),
+;     copies from the other frame buffer (unchanged or moved runs), masked
+;     copies (sparse changes) and copies within the frame.
+;   * Two 64000-byte FCM frame buffers (banks 4 and 5), two screen maps
+;     (bank 1); a flip is one register write in the raster interrupt.
+;     Palettes go to the hidden palette bank and switch with the flip.
+;   * Timing: the vblank is the master clock (the MEGA65's pixel clock and CPU
+;     clock come from one PLL, so it is exact).  Audio DMA runs from a ring
+;     in bank 1.  If a frame is late, the clock and the audio pause together.
+; =============================================================================
+!cpu m65
+
+!ifndef BENCH    { BENCH = 0 }      ; record per-frame timings in attic RAM
+!ifndef VERIFY   { VERIFY = 0 }     ; check per-frame checksums
+!ifndef THROTTLE { THROTTLE = 0 }   ; emulate an SD card: 1/8 raster lines per sector (Xemu)
+!ifndef SDBENCH  { SDBENCH = 0 }    ; only stream the file: measure the SD path
+!ifndef NOLOOP   { NOLOOP = BENCH | VERIFY }
+!ifndef PROBE_N  { PROBE_N = 64 }
+!ifndef PROBE_K  { PROBE_K = 1000 }
+
+; ------------------------------------------------------------------ memory map
+; bank 0  $0100 stack, $0400 Hyppo transfer page (setup only),
+;         $2001-$4FFF player, $5000-$57FF extents, $5800 header copy,
+;         $5900 partition table copy, $5E00 DMA jobs, $5F00 base page.
+;         Free for a SID tune: $0400-$1FFF, $6000-$CFFF, $E000-$FFF9.
+; bank 1  $10000 screen map A, $10800 screen map B, $12000 left/mono audio
+;         ring, $18000 right audio ring
+; bank 2-3  stream ring        bank 4  frame buffer A    bank 5  frame buffer B
+XFER        = $0400
+EXTENTS     = $5000
+MAX_EXT     = 255
+HDR         = $5800
+PTAB        = $5900
+JOBS        = $5e00
+BP          = $5f00
+
+RING_BANK   = $02           ; $20000-$3FFFF
+FB_A        = $04
+FB_B        = $05
+AUD_L       = $2000         ; in bank 1
+AUD_R       = $8000
+AUD_BYTES   = $6000
+
+; chunk types
+CH_VIDEO    = $01
+CH_AUDIO    = $02
+CH_PALETTE  = $03
+CH_FRAME    = $04
+CH_SID      = $05
+CH_END      = $ff
+
+; header fields
+H_FLAGS     = HDR+$05
+H_FRAMES    = HDR+$0a
+H_FREQ      = HDR+$12
+H_STREAM    = HDR+$17
+H_PREROLL   = HDR+$1b
+H_SIDLOAD   = HDR+$21
+H_SIDINIT   = HDR+$23
+H_SIDPLAY   = HDR+$25
+H_SIDSONG   = HDR+$27
+H_SIDSPEED  = HDR+$28
+H_CLKQ      = HDR+$43
+H_CLKR      = HDR+$47
+H_CLKN      = HDR+$49
+F_AUDIO     = $01
+F_STEREO    = $02
+F_AUDIO16   = $04
+F_SID       = $08
+F_CHECKSUM  = $10
+F_NTSC      = $20
+F_PAL       = $40
+
+; DMA job templates: 21 bytes each, same layout, in page JOBS
+J_SRCMB     = 2
+J_DSTMB     = 4
+J_TVAL      = 6
+J_TEN       = 7
+J_CMD       = 9
+J_CNT       = 10
+J_SRC       = 12
+J_DST       = 15
+JT_COPY     = 0             ; chip RAM -> chip RAM
+JT_FILL     = 21
+JT_MASK     = 42            ; copy with transparency
+JT_SD       = 63            ; SD sector buffer -> ring
+JT_IO       = 84            ; ring -> I/O (palette)
+JT_ATTIC    = 105           ; base page -> attic RAM (bench records)
+JT_CLR      = 126           ; fills from setup code
+
+; ------------------------------------------------------------ base page ($5F00)
+rp          = $00   ; 4  stream ring read pointer (28-bit flat)
+cur         = $04   ; 2  cursor in the frame being decoded
+bk          = $06   ; 1  bank of the back buffer
+fr          = $07   ; 1  bank of the front buffer
+n           = $08   ; 2  op length
+dn          = $0a   ; 2  DMA count
+tmp         = $0c   ; 4
+tmp2        = $10   ; 4
+written     = $14   ; 4  stream bytes that have reached the ring
+cstart      = $18   ; 4  stream offset of the current chunk (all before is free)
+clen        = $1c   ; 2  current chunk body length
+ctype       = $1e   ; 1
+sd_act      = $1f   ; 1  bit 7: the reader has something to do
+sd_pend     = $20   ; 1  bit 7: a read is in flight
+wp          = $21   ; 3  ring write address (lo, hi, bank)
+ext_ptr     = $24   ; 2  current extent entry
+ext_sec     = $26   ; 4  next sector to read
+ext_left    = $2a   ; 4  sectors left in this extent
+file_left   = $2e   ; 4  stream sectors still to read
+frame_ready = $32   ; 1  a decoded frame waits for its flip
+playing     = $33   ; 1  bit 7: the vblank clock runs
+pal_pend    = $34   ; 1  a new palette waits in the hidden bank
+pal_bank    = $35   ; 1  palette bank on display (0/1)
+clock       = $36   ; 4  CPU cycles since the first flip (vblank granular)
+due         = $3a   ; 4  when the next frame is due
+due_frac    = $3e   ; 2
+aud_on      = $40   ; 1  bit 7: stream has audio
+aud_run     = $41   ; 1  bit 7: audio started, bit 6: paused
+stalls      = $42   ; 2  vblanks on which a due frame was not ready
+vbl         = $44   ; 2  vblank counter
+shown       = $46   ; 2  frames flipped to the screen
+frame_no    = $48   ; 2  frames decoded
+awp         = $4a   ; 2  audio ring write offset
+achunk      = $4c   ; 2  bytes per audio channel in this chunk
+sid_dst     = $4e   ; 2
+flip_scr    = $50   ; 1  screen map high byte for the ready frame
+vb_cyc      = $51   ; 4  CPU cycles per vblank
+clk_q       = $55   ; 4
+clk_r       = $59   ; 2
+clk_n       = $5b   ; 2
+sid_on      = $5d   ; 1
+errcode     = $5e   ; 1
+sd_t0       = $5f   ; 2  throttle: tick at which the read was issued
+digits      = $d0   ; 10 print_dec (shares b_rec: only used on the final screens)
+b_ptr       = $6b   ; 4  bench: attic pointer
+sectors     = $71   ; 4  sectors read
+csum1       = $75   ; 4
+csum2       = $79   ; 4
+bad         = $7d   ; 2  checksum mismatches
+first_bad   = $7f   ; 2
+ptr         = $81   ; 4  general 32-bit pointer
+lba         = $85   ; 4
+part_lba    = $89   ; 4
+data_lba    = $8d   ; 4
+fat_lba     = $91   ; 4
+spc_shift   = $95   ; 1
+spc         = $96   ; 1
+clus        = $97   ; 4
+need        = $9b   ; 4
+have        = $9f   ; 4
+fat_cached  = $a3   ; 4
+file_lba0   = $a7   ; 4
+nfats       = $ab   ; 1
+fd          = $ac   ; 1
+ext_n       = $ad   ; 1
+stereo      = $ae   ; 1
+aud_freq    = $af   ; 3
+done        = $b2   ; 1  $A5 when a bench/verify run has finished
+part_end    = $b3   ; 4
+itmp        = $b7   ; 4  interrupt-only scratch
+ctrl_val    = $bb   ; 1  audio control register value
+cnt         = $bc   ; 2
+quit        = $be   ; 1
+tov         = $c0   ; 3  timeout counter
+rtmp        = $c3   ; 2  ring_copy scratch
+stmp        = $c5   ; 2  sd_service scratch
+pidx        = $c9   ; 1  partition table offset
+bufsel      = $ca   ; 1  original $D689 bit 7
+retries     = $cb   ; 1
+arem        = $cc   ; 2  audio chunk bytes left (per channel)
+ipal        = $ce   ; 1  interrupt scratch for the palette switch
+zero_jobs   = $e2   ; 1  bench: DMA jobs started with count 0
+zero_tmpl   = $e3   ; 1
+b_rec       = $d0   ; 16 bench record: CIA at start, CIA at ready, vbl, shown, stalls, sectors, data-wait polls
+in_frame    = $e4   ; 1
+calib       = $e5   ; 2  bench: CPU loop iterations per vblank
+nlines      = $f8   ; 2  raster lines per frame (312 PAL, 263 NTSC)
+sdb_v0      = $fa   ; 2  SD bench: vblank at the start
+sdb_vbl     = $fc   ; 2  SD bench: vblanks taken
+sdb_kbs     = $e0   ; 2  SD bench: KB/s
+dmaspd      = $e7   ; 16 bench: DMA speed probes
+
+; ------------------------------------------------------------------ macros
+!macro HYPPO .trap {
+    lda #.trap
+    sta $d640
+    clv
+}
+
+; next stream byte -> A
+!macro GETB {
+    lda [rp],z
+    inw rp
+    bne +
+    jsr rp_bank
++
+}
+
+; service the SD controller if it has finished and the reader has work
+!macro SDPOLL {
+    bit sd_act
+    bpl +
+    lda $d680
+    and #$03
+    bne +
+    jsr sd_service
++
+}
+
+; A <- low byte, X <- high byte of CIA 2 timer A (counts down, ~1 MHz)
+!macro TICKS {
+-   ldx $dd05
+    lda $dd04
+    cpx $dd05
+    bne -
+}
+
+; =============================================================================
+* = $2001
+    !word .bend, 10
+    !byte $fe, $02          ; BANK
+    !pet " 0:"
+    !byte $9e               ; SYS
+    !pet " $2020"
+    !byte 0
+.bend:
+    !word 0
+    !fill $2020 - *, 0
+
+entry:
+    sei
+    cld
+    lda #0
+    tab
+    lda #$47                ; MEGA65 I/O personality
+    sta $d02f
+    lda #$53
+    sta $d02f
+    lda #65                 ; 40.5 MHz
+    sta $00
+    lda #>BP
+    tab
+    ldz #0
+    ldx #0
+    lda #0
+-   sta $00,x               ; clear the base page
+    inx
+    bne -
+    lda $d689
+    and #$80
+    sta bufsel
+    lda #$01                ; colour RAM off $DC00 so the sector buffer maps at $DE00
+    trb $d030
+
+    jsr locate_file         ; Hyppo + partition table + FAT -> extents
+    bcs +
+    jmp setup_error
++   jmp takeover
+
+; =============================================================================
+; Phase A: find the file.  BASIC and the KERNAL are still intact here, so a
+; failure prints a message and returns to BASIC.
+; =============================================================================
+!zone locate
+locate_file:
+    ldx #0
+-   lda fname,x
+    sta XFER,x
+    beq +
+    inx
+    cpx #63
+    bne -
++   ldy #>XFER
+    +HYPPO $2e              ; setname
+    bcs +
+    lda #1
+    jmp .fail
++   +HYPPO $34              ; findfile
+    bcs +
+    lda #2
+    jmp .fail
++   +HYPPO $18              ; openfile
+    bcs +
+    lda #3
+    jmp .fail
++   sta fd
+    +HYPPO $1a              ; readfile: the file's first sector
+    bcs +
+    lda #3
+    jmp .fail
++   ldx #3                  ; the controller still holds its sector number
+-   lda $d681,x
+    sta file_lba0,x
+    dex
+    bpl -
+    lda #$80                ; sector buffer select = SD card
+    tsb $d689
+    lda #$81                ; map the buffer at $DE00
+    sta $d680
+    ldx #0
+-   lda $de00,x
+    sta HDR,x
+    inx
+    bpl -
+    ldx fd
+    +HYPPO $20              ; closefile
+    ; header sanity
+    ldx #3
+-   lda HDR,x
+    cmp magic,x
+    bne .badhdr
+    dex
+    bpl -
+    lda HDR+4
+    cmp #1
+    beq +
+.badhdr:
+    lda #4
+    jmp .fail
++   ; file sectors to map: (512 + stream_len + 511) / 512
+    lda H_STREAM
+    clc
+    adc #$ff
+    sta need
+    lda H_STREAM+1
+    adc #$03                ; + $3FF
+    sta need+1
+    lda H_STREAM+2
+    adc #0
+    sta need+2
+    lda H_STREAM+3
+    adc #0
+    sta need+3
+    ldx #9                  ; / 512
+-   lsr need+3
+    ror need+2
+    ror need+1
+    ror need
+    dex
+    bne -
+    jsr find_partition
+    bcs +
+    lda #5
+    jmp .fail
++   jsr build_extents
+    bcs +
+    jmp .fail               ; A = code
++   lda #$82                ; unmap the sector buffer
+    sta $d680
+    sec
+    rts
+.fail:
+    sta errcode
+    lda #$82
+    sta $d680
+    clc
+    rts
+
+; --- which FAT32 partition holds file_lba0, and which cluster is it?
+!zone part
+find_partition:
+    lda #0
+    sta lba
+    sta lba+1
+    sta lba+2
+    sta lba+3
+    jsr sd_read_sync
+    bcc .no
+    lda $dffe
+    cmp #$55
+    bne .no
+    lda $dfff
+    cmp #$aa
+    bne .no
+    ldx #63                 ; keep the partition table
+-   lda $dfbe,x
+    sta PTAB,x
+    dex
+    bpl -
+    lda #0
+    sta pidx
+.next:
+    ldx pidx
+    lda PTAB+4,x
+    cmp #$0b
+    beq .fat
+    cmp #$0c
+    beq .fat
+.skip:
+    lda pidx
+    clc
+    adc #16
+    sta pidx
+    cmp #64
+    bne .next
+.no:
+    clc
+    rts
+.fat:
+    ldy #0
+-   lda PTAB+8,x
+    sta BP+part_lba,y
+    sta BP+lba,y
+    lda PTAB+12,x
+    sta BP+part_end,y
+    inx
+    iny
+    cpy #4
+    bne -
+    clc                     ; part_end = start + size
+    lda part_end
+    adc part_lba
+    sta part_end
+    lda part_end+1
+    adc part_lba+1
+    sta part_end+1
+    lda part_end+2
+    adc part_lba+2
+    sta part_end+2
+    lda part_end+3
+    adc part_lba+3
+    sta part_end+3
+    jsr sd_read_sync        ; the volume boot record
+    bcc .skip
+    lda $de0b               ; 512 bytes a sector
+    bne .skip
+    lda $de0c
+    cmp #2
+    bne .skip
+    lda $de0d
+    sta spc
+    beq .skip
+    ldy #0                  ; log2(spc)
+-   lsr
+    bcs +
+    iny
+    bra -
++   bne .skip               ; not a power of two
+    sty spc_shift
+    lda $de10
+    sta nfats
+    ; fat_lba = part_lba + reserved
+    clc
+    lda part_lba
+    adc $de0e
+    sta fat_lba
+    lda part_lba+1
+    adc $de0f
+    sta fat_lba+1
+    lda part_lba+2
+    adc #0
+    sta fat_lba+2
+    lda part_lba+3
+    adc #0
+    sta fat_lba+3
+    ; data_lba = fat_lba + nfats * fat size
+    ldx #3
+-   lda $de24,x
+    sta tmp2,x
+    dex
+    bpl -
+    ldq fat_lba
+    stq data_lba
+    lda nfats
+    beq .skip2
+    sta cnt
+-   clc
+    ldq data_lba
+    adcq tmp2
+    stq data_lba
+    dec cnt
+    bne -
+    ldz #0
+    ; inside this partition's data area?
+    ldq file_lba0
+    sec
+    sbcq data_lba
+    bcc .skip2              ; before the data area
+    stq tmp
+    ldq file_lba0
+    sec
+    sbcq part_end
+    bcs .skip2              ; past the partition
+    ldz #0
+    lda spc                 ; on a cluster boundary?
+    dec
+    and tmp
+    bne .skip2
+    ldx spc_shift           ; cluster = (lba0 - data) >> shift + 2
+    beq +
+-   lsr tmp+3
+    ror tmp+2
+    ror tmp+1
+    ror tmp
+    dex
+    bne -
++   clc
+    lda tmp
+    adc #2
+    sta clus
+    lda tmp+1
+    adc #0
+    sta clus+1
+    lda tmp+2
+    adc #0
+    sta clus+2
+    lda tmp+3
+    adc #0
+    sta clus+3
+    sec
+    rts
+.skip2:
+    ldz #0
+    jmp .skip
+
+; --- follow the FAT chain from clus, building extents for `need` sectors
+!zone extents
+build_extents:
+    lda #0
+    sta ext_n
+    sta have
+    sta have+1
+    sta have+2
+    sta have+3
+    lda #$ff
+    sta fat_cached+3
+    lda #<EXTENTS
+    sta ext_ptr
+    lda #>EXTENTS
+    sta ext_ptr+1
+.loop:
+    ; tmp = data_lba + (clus - 2) << shift
+    sec
+    lda clus
+    sbc #2
+    sta tmp
+    lda clus+1
+    sbc #0
+    sta tmp+1
+    lda clus+2
+    sbc #0
+    sta tmp+2
+    lda clus+3
+    sbc #0
+    sta tmp+3
+    ldx spc_shift
+    beq +
+-   asl tmp
+    rol tmp+1
+    rol tmp+2
+    rol tmp+3
+    dex
+    bne -
++   clc
+    ldq tmp
+    adcq data_lba
+    stq tmp
+    ldz #0
+    ; continues the last extent?
+    lda ext_n
+    beq .new
+    ldy #0                  ; tmp2 = start + count of the last extent
+    clc
+    lda (ext_ptr),y
+    ldy #4
+    adc (ext_ptr),y
+    sta tmp2
+    ldy #1
+    lda (ext_ptr),y
+    ldy #5
+    adc (ext_ptr),y
+    sta tmp2+1
+    ldy #2
+    lda (ext_ptr),y
+    ldy #6
+    adc (ext_ptr),y
+    sta tmp2+2
+    ldy #3
+    lda (ext_ptr),y
+    ldy #7
+    adc (ext_ptr),y
+    sta tmp2+3
+    ldx #3
+-   lda tmp,x
+    cmp tmp2,x
+    bne .newext
+    dex
+    bpl -
+    ; extend: count += spc
+    ldy #4
+    clc
+    lda (ext_ptr),y
+    adc spc
+    sta (ext_ptr),y
+    iny
+    lda (ext_ptr),y
+    adc #0
+    sta (ext_ptr),y
+    iny
+    lda (ext_ptr),y
+    adc #0
+    sta (ext_ptr),y
+    iny
+    lda (ext_ptr),y
+    adc #0
+    sta (ext_ptr),y
+    bra .counted
+.newext:
+    lda ext_n
+    cmp #MAX_EXT
+    bcc +
+    lda #6                  ; too fragmented
+    clc
+    rts
++   clc
+    lda ext_ptr
+    adc #8
+    sta ext_ptr
+    lda ext_ptr+1
+    adc #0
+    sta ext_ptr+1
+.new:
+    inc ext_n
+    ldy #0
+-   lda BP+tmp,y
+    sta (ext_ptr),y
+    iny
+    cpy #4
+    bne -
+    lda spc
+    sta (ext_ptr),y
+    lda #0
+    iny
+    sta (ext_ptr),y
+    iny
+    sta (ext_ptr),y
+    iny
+    sta (ext_ptr),y
+.counted:
+    clc
+    lda have
+    adc spc
+    sta have
+    lda have+1
+    adc #0
+    sta have+1
+    lda have+2
+    adc #0
+    sta have+2
+    lda have+3
+    adc #0
+    sta have+3
+    ldq have                ; have >= need?
+    sec
+    sbcq need
+    ldz #0
+    bcc .more
+    sec
+    rts
+.more:
+    ; FAT sector = fat_lba + clus >> 7, entry = (clus & 127) * 4
+    ldq clus
+    stq lba
+    ldz #0
+    ldx #7
+-   lsr lba+3
+    ror lba+2
+    ror lba+1
+    ror lba
+    dex
+    bne -
+    clc
+    ldq lba
+    adcq fat_lba
+    stq lba
+    ldz #0
+    ldx #3
+-   lda lba,x
+    cmp fat_cached,x
+    bne .read
+    dex
+    bpl -
+    bra .cached
+.read:
+    jsr sd_read_sync
+    bcs +
+    lda #7
+    clc
+    rts
++   ldq lba
+    stq fat_cached
+    ldz #0
+.cached:
+    lda clus
+    and #$7f
+    asl
+    asl
+    tax
+    bcs .hi
+    lda $de00,x
+    sta clus
+    lda $de01,x
+    sta clus+1
+    lda $de02,x
+    sta clus+2
+    lda $de03,x
+    and #$0f
+    sta clus+3
+    bra .got
+.hi:
+    lda $df00,x
+    sta clus
+    lda $df01,x
+    sta clus+1
+    lda $df02,x
+    sta clus+2
+    lda $df03,x
+    and #$0f
+    sta clus+3
+.got:
+    ; end of chain before the file's end, or a bad cluster?
+    lda clus+3
+    cmp #$0f
+    bne +
+    lda clus+2
+    cmp #$ff
+    bne +
+    lda clus+1
+    cmp #$ff
+    bne +
+    lda clus
+    cmp #$f7
+    bcc +
+    lda #8
+    clc
+    rts
++   lda clus+3
+    ora clus+2
+    ora clus+1
+    bne +
+    lda clus
+    cmp #2
+    bcs +
+    lda #8
+    clc
+    rts
++   jmp .loop
+
+; --- read sector `lba` and wait; the buffer is mapped at $DE00.  C set = ok
+!zone sdsync
+sd_read_sync:
+    jsr sd_wait
+    bcc .out
+    ldx #3
+-   lda lba,x
+    sta $d681,x
+    dex
+    bpl -
+    lda #$02
+    sta $d680
+    jsr sd_wait
+    bcc .out
+    lda $d680
+    and #$40
+    bne .err
+    lda #$80                ; SD buffer selected and mapped at $DE00 (Hyppo
+    tsb $d689               ; calls may have changed either)
+    lda #$81
+    sta $d680
+    sec
+.out:
+    rts
+.err:
+    clc
+    rts
+
+sd_wait:                    ; wait until the controller is idle; C clear on timeout
+    lda #0
+    sta tov
+    sta tov+1
+    lda #$e0
+    sta tov+2
+-   lda $d680
+    and #$03
+    beq +
+    inc tov
+    bne -
+    inc tov+1
+    bne -
+    inc tov+2
+    bne -
+    clc
+    rts
++   sec
+    rts
+
+; --- setup failure: message through the KERNAL, back to BASIC
+!zone seterr
+setup_error:
+    lda #$80
+    trb $d689
+    lda bufsel
+    tsb $d689
+    lda #$01
+    tsb $d030
+    lda #0
+    tab
+    ldx #0
+-   lda errmsg_head,x
+    beq +
+    jsr $ffd2
+    inx
+    bne -
++   lda BP+errcode
+    asl
+    tay
+    lda errmsgs,y
+    sta .m+1
+    lda errmsgs+1,y
+    sta .m+2
+    ldx #0
+.m: lda $ffff,x
+    beq +
+    jsr $ffd2
+    inx
+    bne .m
++   lda #13
+    jsr $ffd2
+    cli
+    rts
+
+; =============================================================================
+; Phase B: take over the machine
+; =============================================================================
+!zone takeover
+takeover:
+    lda #0
+    tab
+    lda #0                  ; no MAP, all RAM in bank 0 except I/O
+    tax
+    tay
+    taz
+    map
+    eom
+    lda #$35
+    sta $01
+    lda #$04                ; no C65 ROMs mapped; colours 0-15 from the palette
+    sta $d030               ; RAM, not the fixed ROM colours (VIC-III PAL bit)
+-   lda $d610               ; forget keys typed before the start
+    beq +
+    sta $d610
+    bra -
++   lda #$02                ; write-enable banks 2-3 (the C65 ROM area)
+    sta $d641
+    clv
+    lda #>BP
+    tab
+    ldz #0
+    lda #<irq
+    sta $fffe
+    lda #>irq
+    sta $ffff
+    lda #<nmi
+    sta $fffa
+    lda #>nmi
+    sta $fffb
+    lda #$7f                ; CIA interrupts off
+    sta $dc0d
+    sta $dd0d
+    lda $dc0d
+    lda $dd0d
+    lda #0
+    sta $d01a
+    lda #$ff
+    sta $d019
+    lda #$ff                ; CIA 2 timer A: free-running tick counter
+    sta $dd04
+    sta $dd05
+    lda #$11
+    sta $dd0e
+    lda #0                  ; DMA lists live in page JOBS of bank 0
+    sta $d702
+    sta $d704
+    lda #>JOBS
+    sta $d701
+    lda #1
+    tsb $d703               ; F018B
+    lda $d710               ; no badline emulation
+    and #$fe
+    sta $d710
+
+    ; display standard
+    lda H_FLAGS
+    and #F_NTSC
+    beq +
+    lda #$80
+    tsb $d06f
++   lda H_FLAGS
+    and #F_PAL
+    beq +
+    lda #$80
+    trb $d06f
++   lda #<312
+    ldx #>312
+    bit $d06f
+    bpl +
+    lda #<263
+    ldx #>263
++   sta nlines
+    stx nlines+1
+    ldx #3                  ; cycles per vblank
+    bit $d06f
+    bmi +
+-   lda vb_pal,x
+    sta vb_cyc,x
+    dex
+    bpl -
+    bra ++
++
+-   lda vb_ntsc,x
+    sta vb_cyc,x
+    dex
+    bpl -
+++
+    ldx #7                  ; frame period from the header
+-   lda H_CLKQ,x
+    sta clk_q,x
+    dex
+    bpl -
+!if SDBENCH {
+    jmp sd_bench
+}
+    jsr video_init
+    jsr clear_buffers
+!if BENCH {
+    jsr dma_speed
+}
+    jsr audio_init
+    jmp play
+
+; =============================================================================
+; video
+; =============================================================================
+!zone video
+video_init:
+    lda #0
+    sta $d015               ; no sprites
+    sta $d020
+    sta $d021
+    lda #$80                ; hot registers on while the VIC-II/III ones change
+    tsb $d05d
+    lda #$1b
+    sta $d011
+    lda #$c8
+    sta $d016
+    lda #$40                ; 40 columns, 200 lines, FAST, no VIC-III attributes
+    sta $d031
+    lda #$80                ; now freeze the VIC-IV registers
+    trb $d05d
+    lda #$47                ; CHR16 + full-colour chars + VFAST
+    sta $d054
+    lda #80                 ; 80 bytes of screen map a row
+    sta $d058
+    lda #0
+    sta $d059
+    lda #40
+    sta $d05e
+    lda #0
+    sta $d063
+    sta $d060               ; screen map A at $10000
+    sta $d061
+    lda #1
+    sta $d062
+    lda #0
+    sta $d064               ; colour RAM offset 0
+    sta $d065
+    lda #%01000000          ; edit palette bank 1, show bank 0
+    sta $d070
+    sta pal_bank            ; (0)
+    lda #0
+    sta pal_bank
+    ; screen maps: cell (row, col) -> tile $1000 + col*25 + row (A), +$400 (B)
+    lda #$00
+    sta ptr
+    sta ptr+1
+    lda #$01
+    sta ptr+2
+    lda #0
+    sta ptr+3
+    lda #0
+    sta tmp                 ; row
+.row:
+    ldz #0
+    lda #0
+    sta tmp+1               ; col
+.col:
+    ; tile = $1000 + col*25 + row
+    lda tmp+1
+    sta $d770               ; hardware multiplier: col * 25
+    lda #0
+    sta $d771
+    sta $d772
+    sta $d773
+    lda #25
+    sta $d774
+    lda #0
+    sta $d775
+    sta $d776
+    sta $d777
+    clc
+    lda $d778
+    adc tmp
+    sta tmp2
+    lda $d779
+    adc #$10
+    sta tmp2+1
+    lda tmp2
+    sta [ptr],z
+    sta tmp2+2
+    inz
+    lda tmp2+1
+    sta [ptr],z
+    dez
+    lda ptr+1               ; same cell in map B, tile + $400
+    pha
+    ora #$08
+    sta ptr+1
+    lda tmp2+2
+    sta [ptr],z
+    inz
+    lda tmp2+1
+    clc
+    adc #4
+    sta [ptr],z
+    pla
+    sta ptr+1
+    inz
+    inc tmp+1
+    lda tmp+1
+    cmp #40
+    bne .col
+    clc                     ; next row: ptr += 80
+    lda ptr
+    adc #80
+    sta ptr
+    lda ptr+1
+    adc #0
+    sta ptr+1
+    inc tmp
+    lda tmp
+    cmp #25
+    bne .row
+    ldz #0
+    ; colour RAM ($FF80000): byte 0 = 0, byte 1 = $FF (pixel $FF shows colour $FF)
+    lda #$00
+    sta ptr
+    sta ptr+1
+    lda #$f8
+    sta ptr+2
+    lda #$0f
+    sta ptr+3
+    ldx #0
+    lda #<1000
+    sta cnt
+    lda #>1000
+    sta cnt+1
+-   lda #0
+    sta [ptr],z
+    inz
+    lda #$ff
+    sta [ptr],z
+    inz
+    bne +
+    inc ptr+1
++   dew cnt
+    bne -
+    ldz #0
+    rts
+
+clear_buffers:
+    ldx #JT_CLR
+    lda #3                  ; fill
+    sta JOBS+J_CMD,x
+    lda #<64000
+    sta JOBS+J_CNT,x
+    lda #>64000
+    sta JOBS+J_CNT+1,x
+    lda #0
+    sta JOBS+J_SRC,x        ; fill value
+    sta JOBS+J_DST,x
+    sta JOBS+J_DST+1,x
+    lda #FB_A
+    sta JOBS+J_DST+2,x
+    lda #JT_CLR
+    sta $d705
+    ldx #JT_CLR
+    lda #FB_B
+    sta JOBS+J_DST+2,x
+    lda #JT_CLR
+    sta $d705
+    rts
+
+; =============================================================================
+; audio
+; =============================================================================
+!zone audio
+audio_init:
+    lda #0
+    sta $d720
+    sta $d730
+    sta $d740
+    sta $d750
+    lda H_FLAGS
+    and #F_AUDIO
+    bne +
+    rts
++   lda #$80
+    sta aud_on
+    lda H_FLAGS
+    and #F_STEREO
+    sta stereo
+    lda H_FREQ
+    sta aud_freq
+    lda H_FREQ+1
+    sta aud_freq+1
+    lda H_FREQ+2
+    sta aud_freq+2
+    ldx #$c2                ; enable, loop, signed, 8 bit
+    lda H_FLAGS
+    and #F_AUDIO16
+    beq +
+    ldx #$c3                ; 16 bit
++   stx ctrl_val
+    ; channel 0: left (or both sides when mono)
+    lda #<AUD_L
+    sta $d721
+    sta $d72a
+    lda #>AUD_L
+    sta $d722
+    sta $d72b
+    lda #$01
+    sta $d723
+    sta $d72c
+    lda #<(AUD_L+AUD_BYTES)
+    sta $d727
+    lda #>(AUD_L+AUD_BYTES)
+    sta $d728
+    lda #$ff
+    sta $d729
+    ; channel 2: right
+    lda #<AUD_R
+    sta $d741
+    sta $d74a
+    lda #>AUD_R
+    sta $d742
+    sta $d74b
+    lda #$01
+    sta $d743
+    sta $d74c
+    lda #<(AUD_R+AUD_BYTES)
+    sta $d747
+    lda #>(AUD_R+AUD_BYTES)
+    sta $d748
+    lda #$ff
+    sta $d749
+    lda stereo
+    bne .st
+    lda #$ff                ; mono: channel 0 on both sides
+    sta $d71c
+    lda #0
+    sta $d71e
+    bra .fr
+.st:
+    lda #0
+    sta $d71c
+    sta $d71e
+.fr:
+    jsr audio_freq_on
+    lda #$80                ; audio DMA on (through the mixer)
+    sta $d711
+    ; silence in the rings
+    ldx #JT_CLR
+    lda #3
+    sta JOBS+J_CMD,x
+    lda #<($e000-AUD_L)
+    sta JOBS+J_CNT,x
+    lda #>($e000-AUD_L)
+    sta JOBS+J_CNT+1,x
+    lda #0
+    sta JOBS+J_SRC,x
+    lda #<AUD_L
+    sta JOBS+J_DST,x
+    lda #>AUD_L
+    sta JOBS+J_DST+1,x
+    lda #$01
+    sta JOBS+J_DST+2,x
+    lda #JT_CLR
+    sta $d705
+    rts
+
+audio_freq_on:
+    lda aud_freq
+    sta $d724
+    sta $d744
+    lda aud_freq+1
+    sta $d725
+    sta $d745
+    lda aud_freq+2
+    sta $d726
+    sta $d746
+    rts
+
+audio_freq_off:
+    lda #0
+    sta $d724
+    sta $d725
+    sta $d726
+    sta $d744
+    sta $d745
+    sta $d746
+    rts
+
+audio_start:                ; first flip
+    lda ctrl_val
+    sta $d720
+    ldx stereo
+    beq +
+    sta $d740
++   rts
+
+audio_stop:
+    lda #0
+    sta $d720
+    sta $d740
+    rts
+
+; =============================================================================
+; streaming
+; =============================================================================
+!zone stream
+stream_reset:
+    ldx #0
+    lda #0
+-   sta written,x
+    inx
+    cpx #4
+    bne -
+    sta cstart
+    sta cstart+1
+    sta cstart+2
+    sta cstart+3
+    sta sd_pend
+    sta wp
+    sta wp+1
+    sta rp
+    sta rp+1
+    sta rp+3
+    lda #RING_BANK
+    sta wp+2
+    sta rp+2
+    ; extents: start at file sector 1 (sector 0 is the header)
+    lda #<EXTENTS
+    sta ext_ptr
+    lda #>EXTENTS
+    sta ext_ptr+1
+    jsr ext_load
+    jsr ext_advance
+    ; sectors to read = need - 1
+    sec
+    lda need
+    sbc #1
+    sta file_left
+    lda need+1
+    sbc #0
+    sta file_left+1
+    lda need+2
+    sbc #0
+    sta file_left+2
+    lda need+3
+    sbc #0
+    sta file_left+3
+    lda #$80
+    sta sd_act
+    rts
+
+ext_load:                   ; ext_sec/ext_left from the entry at ext_ptr
+    ldy #0
+-   lda (ext_ptr),y
+    sta BP+ext_sec,y
+    iny
+    cpy #8                  ; ext_sec and ext_left are adjacent
+    bne -
+    rts
+
+ext_advance:                ; step the cursor one sector
+    inc ext_sec
+    bne +
+    inc ext_sec+1
+    bne +
+    inc ext_sec+2
+    bne +
+    inc ext_sec+3
++   lda ext_left
+    bne +
+    lda ext_left+1
+    bne ++
+    lda ext_left+2
+    bne +++
+    dec ext_left+3
++++ dec ext_left+2
+++  dec ext_left+1
++   dec ext_left
+    lda ext_left
+    ora ext_left+1
+    ora ext_left+2
+    ora ext_left+3
+    bne +
+    clc
+    lda ext_ptr
+    adc #8
+    sta ext_ptr
+    lda ext_ptr+1
+    adc #0
+    sta ext_ptr+1
+    jsr ext_load
++   rts
+
+; --- called when the controller is idle and sd_act is set
+sd_service:
+    bit sd_pend
+    bmi +
+    jmp .issue
++
+!if THROTTLE {
+    ; emulated card: the sector is ready THROTTLE/8 raster lines after the
+    ; issue (raster lines, not the CIA: Xemu's CIA misbehaves when polled)
+    jsr raster_now          ; A/X = line
+    sec
+    sbc sd_t0
+    sta stmp
+    txa
+    sbc sd_t0+1
+    bpl +
+    clc                     ; wrapped: + lines per frame
+    lda stmp
+    adc nlines
+    sta stmp
+    lda #0
+    adc nlines+1
++   sta stmp+1              ; elapsed lines (0..nlines-1)
+    asl stmp                ; x 8
+    rol stmp+1
+    asl stmp
+    rol stmp+1
+    asl stmp
+    rol stmp+1
+    lda stmp+1
+    cmp #>THROTTLE
+    bcc .notyet
+    bne +
+    lda stmp
+    cmp #<THROTTLE
+    bcs +
+.notyet:
+    rts
++
+}
+    lda $d680
+    and #$40
+    beq +
+    jmp sd_error
++   lda #0
+    sta retries
+!if BENCH {
+    inw b_rec+10            ; sectors read during this frame
+}
+    ; the sector -> ring
+    lda wp
+    sta JOBS+JT_SD+J_DST
+    lda wp+1
+    sta JOBS+JT_SD+J_DST+1
+    lda wp+2
+    sta JOBS+JT_SD+J_DST+2
+    lda #JT_SD
+    sta $d705
+    clc
+    lda wp+1
+    adc #2
+    sta wp+1
+    bne +
+    inc wp+2
+    lda wp+2
+    cmp #RING_BANK+2
+    bne +
+    lda #RING_BANK
+    sta wp+2
++   clc
+    lda written+1
+    adc #2
+    sta written+1
+    bcc +
+    inw written+2
++   inc sectors
+    bne +
+    inc sectors+1
+    bne +
+    inw sectors+2
++   lda #0
+    sta sd_pend
+.issue:
+    lda file_left
+    ora file_left+1
+    ora file_left+2
+    ora file_left+3
+    bne +
+    sta sd_act              ; the whole file is in
+    rts
++   ; room for one more sector? (written - cstart) <= RING - 512
+    sec
+    lda written
+    sbc cstart
+    lda written+1
+    sbc cstart+1
+    sta stmp
+    lda written+2
+    sbc cstart+2
+    sta stmp+1
+    lda written+3
+    sbc cstart+3
+    bne .full
+    lda stmp+1              ; used < $1FE00  <=> hi16 < $01FE
+    cmp #$01
+    bcc .room
+    bne .full
+    lda stmp
+    cmp #$fe
+    bcc .room
+.full:
+    lda #0
+    sta sd_act
+    rts
+.room:
+    ldx #3
+-   lda ext_sec,x
+    sta $d681,x
+    dex
+    bpl -
+    lda #$02
+    sta $d680
+!if THROTTLE {
+    jsr raster_now
+    sta sd_t0
+    stx sd_t0+1
+}
+    lda #$80
+    sta sd_pend
+    jsr ext_advance
+    lda file_left           ; file_left--
+    bne +
+    lda file_left+1
+    bne ++
+    lda file_left+2
+    bne +++
+    dec file_left+3
++++ dec file_left+2
+++  dec file_left+1
++   dec file_left
+    rts
+
+sd_error:
+    lda #$45                ; clear the error and read the sector again
+    sta $d680
+    lda #$44
+    sta $d680
+    inc retries
+    lda retries
+    cmp #20
+    bcc +
+    lda #7
+    jmp fatal
++   lda #$02                ; $D681-$D684 still hold the sector: read it again
+    sta $d680
+    rts
+
+; --- current VIC-II raster line in A (low) / X (high)
+raster_now:
+    ldx #0
+    lda $d011
+    bpl +
+    inx
++   lda $d012
+    rts
+
+; --- advance rp past a full bank
+rp_bank:
+    pha
+    inc rp+2
+    lda rp+2
+    cmp #RING_BANK+2
+    bne +
+    lda #RING_BANK
+    sta rp+2
++   pla
+    rts
+
+; --- rp += dn (no data used)
+rp_skip:
+    clc
+    lda rp
+    adc dn
+    sta rp
+    lda rp+1
+    adc dn+1
+    sta rp+1
+    bcc +
+    jsr rp_bank
++   rts
+
+; --- wait until `tmp` bytes from cstart are in the ring
+wait_avail:
+-   sec
+    lda written
+    sbc cstart
+    sta rtmp
+    lda written+1
+    sbc cstart+1
+    sta rtmp+1
+    lda written+2
+    sbc cstart+2
+    ora #0
+    bne +                   ; >= 64 KB: plenty
+    lda written+3
+    sbc cstart+3
+    bne +
+    lda rtmp+1
+    cmp tmp+1
+    bcc .wait
+    bne +
+    lda rtmp
+    cmp tmp
+    bcs +
+.wait:
+!if BENCH {
+    inw b_rec+12            ; data-wait polls during this frame
+}
+    jsr poll_once
+    jmp wait_avail
++   rts
+
+poll_once:
+    +SDPOLL
+    lda $d610               ; a key stops playback
+    beq +
+    sta $d610
+    lda #$80
+    sta quit
++   rts
+
+; =============================================================================
+; main loop
+; =============================================================================
+!zone play
+play:
+    jsr stream_reset
+    lda #0
+    sta frame_ready
+    sta playing
+    sta pal_pend
+    sta aud_run
+    sta stalls
+    sta stalls+1
+    sta shown
+    sta shown+1
+    sta frame_no
+    sta frame_no+1
+    sta awp
+    sta awp+1
+    sta cur
+    sta cur+1
+    sta quit
+    lda #FB_A
+    sta bk
+    lda #FB_B
+    sta fr
+    lda H_SIDLOAD
+    sta sid_dst
+    lda H_SIDLOAD+1
+    sta sid_dst+1
+    ; preroll: until the ring is full or the whole stream is in
+-   jsr poll_once
+    bit sd_act
+    bmi -
+!if BENCH {
+    lda #0
+    sta b_ptr
+    sta b_ptr+1
+    sta b_ptr+2
+!ifdef BENCHCHIP {
+    lda #$e0                ; records in chip RAM at $1E000 (up to 384 frames)
+    sta b_ptr+1
+    lda #$01
+    sta b_ptr+2
+    lda #$00
+    sta JOBS+JT_ATTIC+J_DSTMB
+}
+    lda #$08
+    sta b_ptr+3
+    sta in_frame            ; (non-zero: the first frame starts at its first chunk)
+    lda #0
+    sta in_frame
+}
+    ; raster interrupt at the bottom border
+    lda #254                ; a few lines into the vertical blank
+    sta $d012
+    lda #$80
+    trb $d011
+    lda #$01
+    sta $d01a
+    cli
+!if BENCH {
+    ; CPU speed check: loop iterations in one vblank period (~14 cycles each)
+    lda vbl
+-   cmp vbl
+    beq -
+    lda #0
+    sta calib
+    sta calib+1
+    lda vbl
+-   inw calib
+    cmp vbl
+    beq -
+}
+
+.chunk:
+    bit quit
+    bpl +
+    jmp stop
++   lda #3
+    sta tmp
+    lda #0
+    sta tmp+1
+    jsr wait_avail
+    +GETB
+    sta ctype
+    +GETB
+    sta clen
+    +GETB
+    sta clen+1
+    clc
+    lda clen
+    adc #3
+    sta tmp
+    lda clen+1
+    adc #0
+    sta tmp+1
+    jsr wait_avail
+    lda ctype
+    cmp #CH_VIDEO
+    bne +
+    jsr wait_flip
+!if BENCH { jsr bench_start }
+    jsr run_ops
+    jmp .release
++   cmp #CH_AUDIO
+    bne +
+    jsr do_audio
+    jmp .release
++   cmp #CH_FRAME
+    bne +
+    jsr wait_flip           ; (a frame with no changes has no video chunk)
+!if BENCH { jsr bench_start }
+    jsr do_frame
+    jmp .release
++   cmp #CH_PALETTE
+    bne +
+    jsr wait_flip
+!if BENCH { jsr bench_start }
+    jsr do_palette
+    jmp .release
++   cmp #CH_SID
+    bne +
+    jsr do_sid
+    jmp .release
++   cmp #CH_END
+    bne +
+    jmp do_end
++   lda #3
+    jmp fatal
+
+.release:
+    clc                     ; cstart += 3 + clen
+    lda cstart
+    adc #3
+    sta cstart
+    bcc +
+    inw cstart+1
+    bne +
+    inc cstart+3
++   clc
+    lda cstart
+    adc clen
+    sta cstart
+    lda cstart+1
+    adc clen+1
+    sta cstart+1
+    bcc +
+    inw cstart+2
++   lda file_left           ; more to read: wake the reader
+    ora file_left+1
+    ora file_left+2
+    ora file_left+3
+    beq +
+    lda #$80
+    sta sd_act
++   jmp .chunk
+
+; --- wait until the last decoded frame is on the screen
+wait_flip:
+    lda frame_ready
+    bne +
+    rts
++
+-   jsr poll_once
+    lda frame_ready
+    bne -
+    rts
+
+; =============================================================================
+; chunk handlers
+; =============================================================================
+!zone handlers
+do_audio:
+    lda clen
+    sta achunk
+    lda clen+1
+    sta achunk+1
+    lda stereo
+    beq +
+    lsr achunk+1
+    ror achunk
++   lda #<AUD_L
+    sta tmp
+    lda #>AUD_L
+    sta tmp+1
+    jsr .chan
+    lda stereo
+    beq +
+    lda #<AUD_R
+    sta tmp
+    lda #>AUD_R
+    sta tmp+1
+    jsr .chan
++   ; awp += achunk (mod AUD_BYTES)
+    clc
+    lda awp
+    adc achunk
+    sta awp
+    lda awp+1
+    adc achunk+1
+    sta awp+1
+    cmp #>AUD_BYTES
+    bcc +
+    sec
+    sbc #>AUD_BYTES
+    sta awp+1
++   rts
+
+.chan:                      ; achunk bytes from rp to ring (tmp) + awp, wrapping
+    lda achunk
+    sta arem
+    lda achunk+1
+    sta arem+1
+    lda awp
+    sta tmp2
+    lda awp+1
+    sta tmp2+1
+.piece:
+    ; room to the ring end: AUD_BYTES - pos
+    sec
+    lda #<AUD_BYTES
+    sbc tmp2
+    sta dn
+    lda #>AUD_BYTES
+    sbc tmp2+1
+    sta dn+1
+    lda arem+1              ; dn = min(dn, arem)
+    cmp dn+1
+    bcc .usen
+    bne .go
+    lda arem
+    cmp dn
+    bcs .go
+.usen:
+    lda arem
+    sta dn
+    lda arem+1
+    sta dn+1
+.go:
+    clc
+    lda tmp
+    adc tmp2
+    sta JOBS+JT_COPY+J_DST
+    lda tmp+1
+    adc tmp2+1
+    sta JOBS+JT_COPY+J_DST+1
+    lda #$01
+    sta JOBS+JT_COPY+J_DST+2
+    sec                     ; arem -= dn
+    lda arem
+    sbc dn
+    sta arem
+    lda arem+1
+    sbc dn+1
+    sta arem+1
+    clc                     ; pos += dn, wraps to 0
+    lda tmp2
+    adc dn
+    sta tmp2
+    lda tmp2+1
+    adc dn+1
+    sta tmp2+1
+    cmp #>AUD_BYTES
+    bcc +
+    lda #0
+    sta tmp2
+    sta tmp2+1
++   ldx #JT_COPY
+    jsr ring_copy
+    lda arem
+    ora arem+1
+    bne .piece
+    rts
+
+do_palette:
+    ; MAPEDPAL = the hidden bank (already), copy 768 bytes to $FFD3100
+    lda #$00
+    sta JOBS+JT_IO+J_DST
+    lda #$31
+    sta JOBS+JT_IO+J_DST+1
+    lda #$0d
+    sta JOBS+JT_IO+J_DST+2
+    lda clen
+    sta dn
+    lda clen+1
+    sta dn+1
+    ldx #JT_IO
+    jsr ring_copy
+    lda #1
+    sta pal_pend
+    rts
+
+do_sid:
+    lda sid_dst
+    sta JOBS+JT_COPY+J_DST
+    lda sid_dst+1
+    sta JOBS+JT_COPY+J_DST+1
+    lda #0
+    sta JOBS+JT_COPY+J_DST+2
+    lda clen
+    sta dn
+    lda clen+1
+    sta dn+1
+    clc
+    lda sid_dst
+    adc clen
+    sta sid_dst
+    lda sid_dst+1
+    adc clen+1
+    sta sid_dst+1
+    ldx #JT_COPY
+    jsr ring_copy
+    ; all of it in?  start the tune
+    lda sid_dst
+    sec
+    sbc H_SIDLOAD
+    sta tmp
+    lda sid_dst+1
+    sbc H_SIDLOAD+1
+    cmp HDR+$2a
+    bne +
+    lda tmp
+    cmp HDR+$29
+    bne +
+    jsr sid_start
++   rts
+
+do_frame:
+!if VERIFY {
+    jsr checksum
+    lda clen
+    cmp #8
+    bcc .nocs
+    ldx #0
+-   +GETB
+    cmp csum1,x
+    bne .bad
+    inx
+    cpx #8
+    bne -
+    bra .csok
+.bad:
+    inx                     ; skip the rest of the stored sum
+    cpx #8
+    beq +
+    +GETB
+    bra .bad
++   lda bad
+    ora bad+1
+    bne +
+    lda frame_no
+    sta first_bad
+    lda frame_no+1
+    sta first_bad+1
++   inw bad
+    lda #2
+    sta $d020
+    bra .csok
+.nocs:
+    lda clen
+    sta dn
+    lda clen+1
+    sta dn+1
+    jsr rp_skip
+.csok:
+} else {
+    lda clen
+    sta dn
+    lda clen+1
+    sta dn+1
+    jsr rp_skip
+}
+!if BENCH {
+    jsr bench_record
+}
+    ; hand the frame to the raster interrupt
+    lda #$00
+    ldx bk
+    cpx #FB_A
+    beq +
+    lda #$08
++   sta flip_scr
+    lda #1
+    sta frame_ready
+    lda #$80
+    sta playing
+    ; next frame goes to the other buffer
+    lda bk
+    ldx fr
+    sta fr
+    stx bk
+    lda #0
+    sta cur
+    sta cur+1
+    inw frame_no
+    rts
+
+do_end:
+    jsr wait_flip           ; last frame on screen
+    lda #0                  ; nothing more is due
+    sta playing
+    ; let it show for a frame, then stop the sound
+    lda vbl
+    clc
+    adc #3
+-   cmp vbl
+    bne -
+    jsr audio_stop
+    lda #0
+    sta playing
+!if NOLOOP {
+    lda #$a5
+    sta done
+-   jmp -
+} else {
+    sei
+    lda #0
+    sta $d01a
+    lda #$08                ; show map B while frame 0 is drawn into A
+    sta $d061
+    jsr clear_buffers
+    jsr audio_init
+    jmp play
+}
+
+stop:
+    sei
+    jsr audio_stop
+    lda #0
+    sta $d01a
+    sta $d418               ; SID volume
+    jmp text_screen
+
+; =============================================================================
+; ring_copy: dn bytes from rp to the destination already set in template X,
+; advancing rp; split at 64 KB banks of the ring.  X = template.
+; =============================================================================
+!zone ringcopy
+ring_copy:
+    stx .t+1
+.loop:
+.t: ldx #0
+    ; m = min(dn, $10000 - rp16)
+    lda dn
+    sta n
+    lda dn+1
+    sta n+1
+    lda rp
+    ora rp+1
+    beq .whole              ; at a bank start: the whole of dn fits
+    sec
+    lda #0
+    sbc rp
+    sta rtmp
+    lda #0
+    sbc rp+1
+    sta rtmp+1              ; rtmp = $10000 - rp16
+    lda dn+1
+    cmp rtmp+1
+    bcc .whole
+    bne .cut
+    lda dn
+    cmp rtmp
+    bcc .whole
+    beq .whole
+.cut:
+    lda rtmp
+    sta n
+    lda rtmp+1
+    sta n+1
+.whole:
+    lda rp
+    sta JOBS+J_SRC,x
+    lda rp+1
+    sta JOBS+J_SRC+1,x
+    lda rp+2
+    sta JOBS+J_SRC+2,x
+    ; dn -= n, rp += n
+    sec
+    lda dn
+    sbc n
+    sta dn
+    lda dn+1
+    sbc n+1
+    sta dn+1
+    clc
+    lda rp
+    adc n
+    sta rp
+    lda rp+1
+    adc n+1
+    sta rp+1
+    bcc +
+    jsr rp_bank
++   lda n
+    sta cnt
+    lda n+1
+    sta cnt+1
+    jsr dma_n               ; advances the template's destination
+    lda dn
+    ora dn+1
+    bne .loop
+    rts
+
+; =============================================================================
+; dma_n: run template X for cnt bytes, in pieces of 1 KB with an SD poll
+; between them.  Advances the template's source and destination.
+; =============================================================================
+!zone dman
+dma_n:
+    stx .x+1
+.loop:
+    lda cnt+1
+    cmp #4
+    bcc .last
+    bne .piece
+    lda cnt
+    beq .last
+.piece:
+    lda #0
+    sta JOBS+J_CNT,x
+    lda #4
+    sta JOBS+J_CNT+1,x
+    txa
+    sta $d705
+    clc
+    lda JOBS+J_DST+1,x
+    adc #4
+    sta JOBS+J_DST+1,x
+    bcc +
+    inc JOBS+J_DST+2,x
++   clc
+    lda JOBS+J_SRC+1,x
+    adc #4
+    sta JOBS+J_SRC+1,x
+    bcc +
+    inc JOBS+J_SRC+2,x
++   sec
+    lda cnt+1
+    sbc #4
+    sta cnt+1
+    +SDPOLL
+.x: ldx #0
+    bra .loop
+.last:
+!if BENCH {
+    lda cnt
+    ora cnt+1
+    bne +
+    inc zero_jobs
+    stx zero_tmpl
++
+}
+    lda cnt
+    sta JOBS+J_CNT,x
+    lda cnt+1
+    sta JOBS+J_CNT+1,x
+    txa
+    sta $d705
+    ; leave the template pointing after the job (callers continue from it)
+    clc
+    lda JOBS+J_DST,x
+    adc cnt
+    sta JOBS+J_DST,x
+    lda JOBS+J_DST+1,x
+    adc cnt+1
+    sta JOBS+J_DST+1,x
+    bcc +
+    inc JOBS+J_DST+2,x
++   rts
+
+; =============================================================================
+; video ops
+; =============================================================================
+!zone ops
+run_ops:
+!if BENCH {
+}
+.op:
+    +SDPOLL
+    +GETB
+    tax
+    and #$1f
+    beq .ext
+    cmp #30
+    bcs .long
+    sta n
+    lda #0
+    sta n+1
+    txa
+    lsr
+    lsr
+    lsr
+    lsr
+    and #$0e
+    tax
+    jmp (optab,x)
+.long:
+    bne .l31
+    +GETB
+    clc
+    adc #30
+    sta n
+    lda #0
+    adc #0
+    sta n+1
+    bra .disp
+.l31:
+    +GETB
+    sta n
+    +GETB
+    sta n+1
+.disp:
+    txa
+    lsr
+    lsr
+    lsr
+    lsr
+    and #$0e
+    tax
+    jmp (optab,x)
+.ext:
+    cpx #$e0                ; EXT END
+    bne +
+    rts
++   lda #4
+    jmp fatal
+
+optab:
+    !word op_skip, op_lit, op_fill, op_prev, op_move, op_mask, op_self, op_bad
+
+op_bad:
+    lda #4
+    jmp fatal
+
+; cursor += n, destination = back buffer at the old cursor
+!macro DST_CUR {
+    lda cur
+    sta JOBS+J_DST,x
+    clc
+    adc n
+    sta cur
+    lda cur+1
+    sta JOBS+J_DST+1,x
+    adc n+1
+    sta cur+1
+    lda bk
+    sta JOBS+J_DST+2,x
+    lda n
+    sta cnt
+    lda n+1
+    sta cnt+1
+}
+
+op_skip:
+    clc
+    lda cur
+    adc n
+    sta cur
+    lda cur+1
+    adc n+1
+    sta cur+1
+    jmp .op
+
+op_fill:
+    +GETB
+    ldx #JT_FILL
+    sta JOBS+J_SRC,x
+    +DST_CUR
+    jsr dma_n
+    jmp .op
+
+op_prev:
+    ldx #JT_COPY
+    lda cur
+    sta JOBS+J_SRC,x
+    lda cur+1
+    sta JOBS+J_SRC+1,x
+    lda fr
+    sta JOBS+J_SRC+2,x
+    +DST_CUR
+    jsr dma_n
+    jmp .op
+
+op_move:
+    +GETB
+    sta tmp
+    +GETB
+    sta tmp+1
+    ldx #JT_COPY
+    clc
+    lda cur
+    adc tmp
+    sta JOBS+J_SRC,x
+    lda cur+1
+    adc tmp+1
+    sta JOBS+J_SRC+1,x
+    lda fr
+    sta JOBS+J_SRC+2,x
+    +DST_CUR
+    jsr dma_n
+    jmp .op
+
+op_self:
+    +GETB
+    sta tmp
+    +GETB
+    sta tmp+1
+    ldx #JT_COPY
+    sec
+    lda cur
+    sbc tmp
+    sta JOBS+J_SRC,x
+    lda cur+1
+    sbc tmp+1
+    sta JOBS+J_SRC+1,x
+    lda bk
+    sta JOBS+J_SRC+2,x
+    +DST_CUR
+    jsr dma_n
+    jmp .op
+
+op_lit:
+    ldx #JT_COPY
+    bra .lit
+op_mask:
+    +GETB
+    ldx #JT_MASK
+    sta JOBS+J_TVAL,x
+.lit:
+    lda cur
+    sta JOBS+J_DST,x
+    lda cur+1
+    sta JOBS+J_DST+1,x
+    lda bk
+    sta JOBS+J_DST+2,x
+    clc
+    lda cur
+    adc n
+    sta cur
+    lda cur+1
+    adc n+1
+    sta cur+1
+    lda n
+    sta dn
+    lda n+1
+    sta dn+1
+    jsr ring_copy
+    jmp .op
+
+; =============================================================================
+; raster interrupt: the vblank clock, flips, palette switch, audio pause
+; =============================================================================
+!zone irq
+irq:
+    pha
+    phx
+    phy
+    phz
+    tba
+    pha
+    lda #>BP
+    tab
+    cld
+    lda $d019
+    and #$01
+    beq .cia
+    sta $d019
+    jsr vblank
+.cia:
+    lda sid_on
+    beq .out
+    lda $dc0d
+    and #$01
+    beq .out
+    jsr sid_play
+.out:
+    pla
+    tab
+    plz
+    ply
+    plx
+    pla
+nmi:
+    rti
+
+vblank:
+    inw vbl
+    bit playing
+    bmi +
+    rts
++   ; itmp = clock + vb_cyc
+    clc
+    ldq clock
+    adcq vb_cyc
+    stq itmp
+    ; due yet?  (itmp - due >= 0)
+    sec
+    sbcq due
+    bpl .due
+    ldq itmp                ; not yet: the clock moves on
+    stq clock
+    rts
+.due:
+    lda frame_ready
+    bne .flip
+    ; due but not decoded: stall, the clock and the audio wait
+    inw stalls
+    bit aud_run
+    bvs +
+    bpl +
+    jsr audio_freq_off
+    lda #$c0
+    sta aud_run
++   rts
+.flip:
+    lda flip_scr
+    sta $d061
+    lda pal_pend
+    beq +
+    lda pal_bank            ; show the hidden bank, hide the old one
+    eor #1
+    sta pal_bank
+    asl
+    asl
+    asl
+    asl
+    sta ipal                ; BTPALSEL
+    lda pal_bank
+    eor #1
+    lsr
+    ror
+    ror                     ; MAPEDPAL in bits 7-6
+    ora ipal
+    sta $d070
+    lda #0
+    sta pal_pend
++   lda shown
+    ora shown+1
+    bne .later
+    ; first flip: time zero, start the sound
+    lda #0
+    sta clock
+    sta clock+1
+    sta clock+2
+    sta clock+3
+    sta due
+    sta due+1
+    sta due+2
+    sta due+3
+    sta due_frac
+    sta due_frac+1
+    bit aud_on
+    bpl .adv
+    jsr audio_start
+    lda #$80
+    sta aud_run
+    bra .adv
+.later:
+    ldq itmp
+    stq clock
+    bit aud_run             ; resume after a stall
+    bvc .adv
+    jsr audio_freq_on
+    lda #$80
+    sta aud_run
+.adv:
+    clc                     ; due += clk_q + clk_r/clk_n
+    ldq due
+    adcq clk_q
+    stq due
+    clc
+    lda due_frac
+    adc clk_r
+    sta due_frac
+    lda due_frac+1
+    adc clk_r+1
+    sta due_frac+1
+    lda due_frac+1
+    cmp clk_n+1
+    bcc +
+    bne ++
+    lda due_frac
+    cmp clk_n
+    bcc +
+++  sec
+    lda due_frac
+    sbc clk_n
+    sta due_frac
+    lda due_frac+1
+    sbc clk_n+1
+    sta due_frac+1
+    inc due
+    bne +
+    inc due+1
+    bne +
+    inw due+2
++   lda #0
+    sta frame_ready
+    inw shown
+    rts
+
+; =============================================================================
+; SID
+; =============================================================================
+!zone sid
+sid_start:
+    lda H_SIDINIT
+    sta .init+1
+    lda H_SIDINIT+1
+    sta .init+2
+    lda H_SIDPLAY
+    sta .play+1
+    lda H_SIDPLAY+1
+    sta .play+2
+    php
+    sei
+    lda #0
+    tab
+    lda H_SIDSONG
+    ldx #0
+    ldy #0
+    ldz #0
+.init:
+    jsr $ffff
+    lda #>BP
+    tab
+    ldz #0
+    plp
+    ; CIA 1 timer A at 50 or 60 Hz
+    ldx #0
+    lda H_SIDSPEED
+    beq +
+    ldx #2
++   bit $d06f
+    bpl +
+    inx
+    inx
+    inx
+    inx
++   lda sid_rates,x
+    sta $dc04
+    lda sid_rates+1,x
+    sta $dc05
+    lda #$11
+    sta $dc0e
+    lda #$81
+    sta $dc0d
+    lda #1
+    sta sid_on
+    rts
+
+sid_play:
+    lda #0
+    tab
+    ldz #0
+.play:
+    jsr $ffff
+    lda #>BP
+    tab
+    rts
+
+; CIA ticks: PAL 984375 Hz, NTSC 1022727 Hz
+sid_rates:
+    !word 19688, 16406      ; PAL: 50, 60 Hz
+    !word 20455, 17045      ; NTSC: 50, 60 Hz
+
+; =============================================================================
+; verify: Fletcher-style sums over the back buffer, like format.checksum()
+; =============================================================================
+!if VERIFY {
+!zone csum
+checksum:
+    lda #0
+    ldx #7
+-   sta csum1,x
+    dex
+    bpl -
+    sta ptr
+    sta ptr+1
+    sta ptr+3
+    lda bk
+    sta ptr+2
+    lda #<16000
+    sta cnt
+    lda #>16000
+    sta cnt+1
+.l:
+    ldz #0
+    ldq [ptr]
+    clc
+    adcq csum1
+    stq csum1
+    clc
+    adcq csum2
+    stq csum2
+    clc
+    lda ptr
+    adc #4
+    sta ptr
+    bcc +
+    inc ptr+1
++   dew cnt
+    bne .l
+    ldz #0
+    rts
+}
+
+; =============================================================================
+; bench: one 8-byte record per frame in attic RAM at $8000000
+; =============================================================================
+!if BENCH {
+!zone bench
+dma_speed:                  ; raster lines for a 64000-byte fill and copy -> dmaspd
+-   lda $d012               ; start at line 0
+    bne -
+    lda $d011
+    bmi -
+    jsr clear_buffers       ; two fills
+    jsr raster
+    sta dmaspd
+    stx dmaspd+1
+-   lda $d012
+    bne -
+    lda $d011
+    bmi -
+    ldx #JT_COPY
+    lda #0
+    sta JOBS+J_SRC,x
+    sta JOBS+J_SRC+1,x
+    sta JOBS+J_DST,x
+    sta JOBS+J_DST+1,x
+    lda #FB_A
+    sta JOBS+J_SRC+2,x
+    lda #FB_B
+    sta JOBS+J_DST+2,x
+    lda #<64000
+    sta JOBS+J_CNT,x
+    lda #>64000
+    sta JOBS+J_CNT+1,x
+    lda #JT_COPY
+    sta $d705
+    jsr raster
+    sta dmaspd+2
+    stx dmaspd+3
+    ; 1000 fills of 64 bytes with the decoder's FILL template, CIA2-timed
+    ldx #JT_FILL
+    lda #<PROBE_N
+    sta JOBS+J_CNT,x
+    lda #>PROBE_N
+    sta JOBS+J_CNT+1,x
+    sta JOBS+J_DST,x
+    sta JOBS+J_DST+1,x
+    lda #FB_A
+    sta JOBS+J_DST+2,x
+    lda #<PROBE_K
+    sta cnt
+    lda #>PROBE_K
+    sta cnt+1
+    +TICKS
+    sta dmaspd+4
+    stx dmaspd+5
+-   lda #JT_FILL
+    sta $d705
+    dew cnt
+    bne -
+    +TICKS
+    sta dmaspd+6
+    stx dmaspd+7
+    ; the same 1000 jobs through dma_n (as the op handlers use it)
+    lda #<PROBE_K
+    sta tmp
+    lda #>PROBE_K
+    sta tmp+1
+    +TICKS
+    sta dmaspd+8
+    stx dmaspd+9
+-   ldx #JT_FILL
+    lda #<PROBE_N
+    sta cnt
+    lda #>PROBE_N
+    sta cnt+1
+    lda #0
+    sta JOBS+J_DST,x
+    sta JOBS+J_DST+1,x
+    jsr dma_n
+    dew tmp
+    bne -
+    +TICKS
+    sta dmaspd+10
+    stx dmaspd+11
+    ; run_ops on 64 FILL ops of 1000 bytes written into the ring at $20000
+    lda #0
+    sta ptr
+    sta ptr+3
+    lda #$e0
+    sta ptr+1
+    lda #$01                ; $1E000
+    sta ptr+2
+    ldz #0
+    ldx #63
+-   lda #$5f                ; FILL, 16-bit length
+    sta [ptr],z
+    inz
+    lda #<1000
+    sta [ptr],z
+    inz
+    lda #>1000
+    sta [ptr],z
+    inz
+    txa
+    sta [ptr],z
+    inz
+    dex
+    bne -
+    lda #$e0                ; EXT END
+    sta [ptr],z
+    ldz #0
+    lda #0
+    sta rp
+    sta rp+3
+    sta cur
+    sta cur+1
+    sta sd_act
+    lda #$e0
+    sta rp+1
+    lda #$01
+    sta rp+2
+    lda #FB_A
+    sta bk
+!ifdef PROBE_LINE {
+-   lda $d011               ; start at raster line PROBE_LINE
+    bmi -
+-   lda $d012
+    cmp #PROBE_LINE
+    bne -
+}
+    +TICKS
+    sta dmaspd+12
+    stx dmaspd+13
+    jsr run_ops
+    +TICKS
+    sta dmaspd+14
+    stx dmaspd+15
+    jmp clear_buffers       ; the stream assumes both buffers start at zero
+
+bench_start:                ; first chunk of a frame after its buffer is free
+    lda in_frame
+    bne +
+    inc in_frame
+    +TICKS                  ; CIA 2 timer A: two reads a frame are exact in Xemu
+    sta b_rec               ; (polling it in a loop is not, nor is the raster
+    stx b_rec+1             ; counter during the vertical blank)
++   rts
+
+raster:                     ; A/X = VIC-II raster line (0-311)
+    ldx #0
+    lda $d011
+    bpl +
+    inx
++   lda $d012
+    rts
+
+bench_record:
+    +TICKS
+    sta b_rec+2
+    stx b_rec+3
+    lda vbl
+    sta b_rec+4
+    lda vbl+1
+    sta b_rec+5
+    lda shown
+    sta b_rec+6
+    lda shown+1
+    sta b_rec+7
+    lda stalls
+    sta b_rec+8
+    lda stalls+1
+    sta b_rec+9
+    ldx #JT_ATTIC
+    lda b_ptr
+    sta JOBS+J_DST,x
+    lda b_ptr+1
+    sta JOBS+J_DST+1,x
+    lda b_ptr+2
+    sta JOBS+J_DST+2,x
+!ifndef NOATTIC {
+    lda #JT_ATTIC
+    sta $d705
+}
+    clc
+    lda b_ptr
+    adc #16
+    sta b_ptr
+    bcc +
+    inw b_ptr+1
++   lda #0
+    sta in_frame
+    ldx #15
+-   sta b_rec,x
+    dex
+    bpl -
+    rts
+}
+
+; =============================================================================
+; errors after the takeover: a text screen
+; =============================================================================
+!zone fatal
+fatal:
+    sta errcode
+    sei
+    jsr audio_stop
+text_screen:
+    jsr text_init
+    lda #<msg_stop
+    ldx #>msg_stop
+    ldy #12
+    jsr print
+    lda errcode
+    beq +
+    lda #<msg_err
+    ldx #>msg_err
+    ldy #14
+    jsr print
+    lda errcode
+    ora #$30
+    sta (ptr),y
++
+-   jmp -
+
+text_init:                  ; VIC-II style 40x25 text at $0400, white on black
+    lda #0
+    sta $d01a
+    sta $d418
+    sta $d711
+    lda #$80                ; hot registers back on
+    tsb $d05d
+    lda #0
+    sta $d054
+    sta $d031
+    lda #$1b
+    sta $d011
+    lda #$c8
+    sta $d016
+    lda #$14                ; screen $0400, characters from the character ROM
+    sta $d018
+    lda $dd00
+    ora #$03
+    sta $dd00
+    lda #%11110011          ; edit and show palette bank 3
+    sta $d070
+    lda #0
+    sta $d100
+    sta $d200
+    sta $d300
+    lda #$ff
+    sta $d101
+    sta $d201
+    sta $d301
+    lda #0
+    sta $d020
+    sta $d021
+    ldx #0
+-   lda #$20
+    sta $0400,x
+    sta $0500,x
+    sta $0600,x
+    sta $0700,x
+    lda #1
+    sta $d800,x
+    sta $d900,x
+    sta $da00,x
+    sta $db00,x
+    inx
+    bne -
+    rts
+
+; print the screen-code string at X:A on row Y; leaves (ptr),y after it
+print:
+    sta tmp
+    stx tmp+1
+    lda #0                  ; ptr = $0400 + 40*Y
+    sta ptr+1
+    tya
+    asl
+    asl
+    asl                     ; *8
+    sta ptr
+    asl
+    rol ptr+1
+    asl
+    rol ptr+1               ; *32
+    clc
+    adc ptr
+    sta ptr
+    lda ptr+1
+    adc #$04
+    sta ptr+1
+    ldy #0
+-   lda (tmp),y
+    beq +
+    sta (ptr),y
+    iny
+    bne -
++   rts
+
+; print the 32-bit number in tmp at (ptr),y onwards (decimal)
+print_dec:
+    sty cnt
+    ldx #9
+-   lda #0
+    sta digits,x
+--  sec                     ; tmp - 10^x
+    lda tmp
+    sbc p10_0,x
+    sta tmp2
+    lda tmp+1
+    sbc p10_1,x
+    sta tmp2+1
+    lda tmp+2
+    sbc p10_2,x
+    sta tmp2+2
+    lda tmp+3
+    sbc p10_3,x
+    bcc +
+    sta tmp+3
+    lda tmp2+2
+    sta tmp+2
+    lda tmp2+1
+    sta tmp+1
+    lda tmp2
+    sta tmp
+    inc digits,x
+    bra --
++   dex
+    bpl -
+    ldy cnt
+    ldx #9
+-   lda digits,x            ; skip leading zeros
+    bne +
+    dex
+    bne -
++
+-   lda digits,x
+    ora #$30
+    sta (ptr),y
+    iny
+    dex
+    bpl -
+    rts
+p10_0: !byte <1, <10, <100, <1000, <10000, <100000, <1000000, <10000000, <100000000, <1000000000
+p10_1: !byte >1, >10, >100, >1000, >10000, >100000, >1000000, >10000000, >100000000, >1000000000
+p10_2: !byte ^1, ^10, ^100, ^1000, ^10000, ^100000, ^1000000, ^10000000, ^100000000, ^1000000000
+p10_3: !byte 0, 0, 0, 0, 0, 0, 0, 0, 1000000000 >> 24 - 0, 1000000000 >> 24
+!if SDBENCH {
+; =============================================================================
+; SD benchmark: stream the whole file through the player's SD path as fast as
+; it goes, consuming each sector at once.  KB/s on screen and in sdb_*.
+; =============================================================================
+sd_bench:
+    jsr stream_reset
+    lda #0
+    sta playing
+    lda #254                ; a few lines into the vertical blank
+    sta $d012
+    lda #$80
+    trb $d011
+    lda #$01
+    sta $d01a
+    cli
+    lda vbl                 ; start on a vblank
+-   cmp vbl
+    beq -
+    lda vbl
+    sta sdb_v0
+    lda vbl+1
+    sta sdb_v0+1
+.loop:
+    +SDPOLL
+    ldx #3                  ; everything read is consumed at once
+-   lda written,x
+    sta cstart,x
+    dex
+    bpl -
+    lda file_left
+    ora file_left+1
+    ora file_left+2
+    ora file_left+3
+    beq +
+    lda #$80
+    sta sd_act
+    bra .loop
++   bit sd_pend             ; wait for the last sector
+    bmi .loop
+    sec
+    lda vbl
+    sbc sdb_v0
+    sta sdb_vbl
+    lda vbl+1
+    sbc sdb_v0+1
+    sta sdb_vbl+1
+    sei
+    ; KB/s = sectors/2 * 50 / vblanks  (PAL; NTSC 59.94)
+    lda sectors
+    sta $d770
+    lda sectors+1
+    sta $d771
+    lda sectors+2
+    sta $d772
+    lda #0
+    sta $d773
+    lda #25                 ; (sectors * 25) / vblanks = KB/s at 50 Hz
+    bit $d06f
+    bpl +
+    lda #30
++   sta $d774
+    lda #0
+    sta $d775
+    sta $d776
+    sta $d777
+    ldx #3
+-   lda $d778,x             ; product -> dividend
+    sta $d770,x
+    dex
+    bpl -
+    lda sdb_vbl
+    sta $d774
+    lda sdb_vbl+1
+    sta $d775
+    lda #0
+    sta $d776
+    sta $d777
+-   bit $d70f               ; divider busy
+    bmi -
+    lda $d76c
+    sta sdb_kbs
+    lda $d76d
+    sta sdb_kbs+1
+    jsr text_init
+    lda #<msg_sdb
+    ldx #>msg_sdb
+    ldy #10
+    jsr print
+    lda sdb_kbs
+    sta tmp
+    lda sdb_kbs+1
+    sta tmp+1
+    lda #0
+    sta tmp+2
+    sta tmp+3
+    jsr print_dec
+    lda #<msg_sdb2
+    ldx #>msg_sdb2
+    ldy #12
+    jsr print
+    ldx #3
+-   lda sectors,x
+    sta tmp,x
+    dex
+    bpl -
+    jsr print_dec
+    lda #<msg_sdb3
+    ldx #>msg_sdb3
+    ldy #13
+    jsr print
+    lda sdb_vbl
+    sta tmp
+    lda sdb_vbl+1
+    sta tmp+1
+    lda #0
+    sta tmp+2
+    sta tmp+3
+    jsr print_dec
+    lda #$a5
+    sta done
+-   jmp -
+msg_sdb:    !scr "sd read speed (kb/s): ", 0
+msg_sdb2:   !scr "sectors read: ", 0
+msg_sdb3:   !scr "video frames taken: ", 0
+}
+
+; =============================================================================
+; data
+; =============================================================================
+magic:      !text "M65V"
+vb_pal:     !32 810000      ; CPU cycles per PAL frame (864 x 625 pixels at 27 MHz)
+vb_ntsc:    !32 675675      ; NTSC: 858 x 525
+
+errmsg_head: !pet 13, "m65v: ", 0
+errmsgs:    !word em0, em1, em2, em3, em4, em5, em6, em7, em8
+em0:        !pet "error", 0
+em1:        !pet "bad file name", 0
+em2:        !pet "video file not found in this directory", 0
+em3:        !pet "cannot read the video file", 0
+em4:        !pet "not an m65v version 1 file", 0
+em5:        !pet "cannot locate the file on the sd card", 0
+em6:        !pet "file too fragmented (copy it again)", 0
+em7:        !pet "sd card read error", 0
+em8:        !pet "file shorter than its header says", 0
+
+msg_stop:   !scr "m65v player stopped. press reset.", 0
+msg_err:    !scr "error ", 0
+
+            !align 255, 0
+fname:      !text "VIDEO.M65", 0
+            !fill 64 - (* - fname), 0
+
+end_of_code:
+!if end_of_code > EXTENTS { !error "player code overlaps the extent table" }
+
+; =============================================================================
+; DMA job templates (page JOBS)
+; =============================================================================
+* = JOBS
+!macro JOB .srcmb, .dstmb, .ten, .cmd, .srcbank, .dst, .dstbank {
+    !byte $0b, $80, .srcmb, $81, .dstmb, $86, 0, .ten, $00
+    !byte .cmd
+    !word 0
+    !word 0
+    !byte .srcbank
+    !word .dst
+    !byte .dstbank
+    !byte 0
+    !word 0
+}
+    +JOB $00, $00, $06, $00, $00, $0000, $00      ; JT_COPY
+    +JOB $00, $00, $06, $03, $00, $0000, $00      ; JT_FILL
+    +JOB $00, $00, $07, $00, $00, $0000, $00      ; JT_MASK
+    !byte $0b, $80, $ff, $81, $00, $86, 0, $06, $00   ; JT_SD: $FFD6E00 -> ring
+    !byte $00
+    !word 512
+    !word $6e00
+    !byte $0d
+    !word 0
+    !byte 0
+    !byte 0
+    !word 0
+    +JOB $00, $ff, $06, $00, $00, $3100, $0d      ; JT_IO: ring -> palette
+    !byte $0b, $80, $00, $81, $80, $86, 0, $06, $00   ; JT_ATTIC: base page -> $80xxxxx
+    !byte $00
+    !word 16
+    !word BP + b_rec
+    !byte $00
+    !word 0
+    !byte 0
+    !byte 0
+    !word 0
+    +JOB $00, $00, $06, $03, $00, $0000, $00      ; JT_CLR
