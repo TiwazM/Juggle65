@@ -1,10 +1,10 @@
 ; =============================================================================
-; M65VPLAY - player for M65V lossless video streams on a stock MEGA65
+; JUGGLE65 - player for Juggle65 lossless video streams on a stock MEGA65
 ;
-;   acme -f cbm -o m65vplay.prg [-DBENCH=1] [-DVERIFY=1] [-DTHROTTLE=n] m65vplay.asm
+;   acme -f cbm -o juggle65.prg [-DBENCH=1] [-DVERIFY=1] [-DTHROTTLE=n] juggle65.asm
 ;
 ; The file name it opens is the zero-terminated string at `fname` (patched by
-; m65video.py).  The video file must sit in the SD card directory Hyppo is in
+; juggle65.py).  The video file must sit in the SD card directory Hyppo is in
 ; (normally the root, or the folder the current D81 was mounted from).
 ;
 ; How it works
@@ -3061,27 +3061,27 @@ msg_sdb3:   !scr "video frames taken: ", 0
 ; =============================================================================
 ; data
 ; =============================================================================
-magic:      !text "M65V"
+magic:      !text "JUGL"
 vb_pal:     !32 810000      ; CPU cycles per PAL frame (864 x 625 pixels at 27 MHz)
 vb_ntsc:    !32 675675      ; NTSC: 858 x 525
 
-errmsg_head: !pet 13, "m65v: ", 0
+errmsg_head: !pet 13, "juggle65: ", 0
 errmsgs:    !word em0, em1, em2, em3, em4, em5, em6, em7, em8
 em0:        !pet "error", 0
 em1:        !pet "bad file name", 0
 em2:        !pet "video file not found in this directory", 0
 em3:        !pet "cannot read the video file", 0
-em4:        !pet "not an m65v version 1 file", 0
+em4:        !pet "not a juggle65 version 1 file", 0
 em5:        !pet "cannot locate the file on the sd card", 0
 em6:        !pet "file too fragmented (copy it again)", 0
 em7:        !pet "sd card read error", 0
 em8:        !pet "file shorter than its header says", 0
 
-msg_stop:   !scr "m65v player stopped. press reset.", 0
+msg_stop:   !scr "juggle65 stopped. press reset.", 0
 msg_err:    !scr "error ", 0
 
             !align 255, 0
-fname:      !text "VIDEO.M65", 0
+fname:      !text "VIDEO.JGL", 0
             !fill 64 - (* - fname), 0
 
 end_of_code:

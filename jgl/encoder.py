@@ -1,4 +1,4 @@
-"""The M65V encoder: video file in, .M65 stream out."""
+"""The Juggle65 encoder: video file in, .JGL stream out."""
 import hashlib
 import math
 import sys

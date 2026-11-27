@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Run the M65V player in Xemu (headless) against an encoded file.
+"""Run the Juggle65 player in Xemu (headless) against an encoded file.
 
-  xemu_run.py FILE.M65 [--build verify|bench|plain] [--throttle MB/s]
+  xemu_run.py FILE.JGL [--build verify|bench|plain] [--throttle MB/s]
               [--shots N] [--timeout S] [--json OUT]
 
 * clones Xemu's SD card image (APFS copy-on-write, the original is never
-  touched) and copies FILE.M65 onto it as VIDEO.M65 (with mtools);
+  touched) and copies FILE.JGL onto it as VIDEO.JGL (with mtools);
 * boots Xemu (`$XEMU`, default the xemu-mcp build, whose CPU/DMA timing
   matches a MEGA65 R6) and RUNs the player built for this test;
 * waits for the player's done flag and reads its counters, the per-frame
@@ -24,8 +24,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from m65v import player, refdec                      # noqa: E402
-from m65v.format import from_linear, regs_to_palette  # noqa: E402
+from jgl import player, refdec                      # noqa: E402
+from jgl.format import from_linear, regs_to_palette  # noqa: E402
 
 XEMU = os.environ.get("XEMU", os.path.expanduser("~/Documents/GitHub/xemu-mcp/build/bin/xmega65.native"))
 M65RS = os.environ.get("M65RS", "/Applications/mega65studio/m65rs")
@@ -38,14 +38,14 @@ OFF = dict(frame_no=0x48, shown=0x46, stalls=0x42, vbl=0x44, sectors=0x71, bad=0
 
 class Xemu:
     def __init__(self, workdir, img, videostd=0, sleepless=True):
-        self.sock = os.path.join("/tmp", f"m65v-xemu-{os.getpid()}.sock")
+        self.sock = os.path.join("/tmp", f"juggle65-xemu-{os.getpid()}.sock")
         if os.path.exists(self.sock):
             os.remove(self.sock)
         # Xemu rewrites mega65-template.cfg in its shared preferences folder at
         # every start (write .TMP, rename); two starting at once collide and
         # one pops an error dialog.  Only one instance runs at a time.
         import fcntl
-        self.lockf = open("/tmp/m65v-xemu.lock", "w")
+        self.lockf = open("/tmp/juggle65-xemu.lock", "w")
         fcntl.flock(self.lockf, fcntl.LOCK_EX)
         self.log = open(os.path.join(workdir, "xemu.log"), "w")
         args = [XEMU, "-headless", "-besure", "-fastboot", "-nomcp",
@@ -162,7 +162,7 @@ def main():
     ap.add_argument("--shots", type=int, default=0, help="screenshots to compare with the reference")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--json")
-    ap.add_argument("--name", default="VIDEO.M65")
+    ap.add_argument("--name", default="VIDEO.JGL")
     ap.add_argument("--ntsc", action="store_true")
     ap.add_argument("--fragment", type=int, default=0, help="split the file into about N+1 runs")
     ap.add_argument("--peek", action="append", default=[], help="ADDR:LEN (hex) to read at the end")
@@ -171,7 +171,7 @@ def main():
     tag = os.path.splitext(os.path.basename(a.file))[0]
     work = os.path.join(ROOT, "out", "xemu", f"{tag}-{a.build}-{a.throttle:g}" + (f"-frag{a.fragment}" if a.fragment else ""))
     os.makedirs(work, exist_ok=True)
-    prg = os.path.join(work, "M65VPLAY.PRG")
+    prg = os.path.join(work, "JUGGLE65.PRG")
     syms = player.build_player(prg, a.name, bench=a.build in ("bench", "both"),
                                verify=a.build in ("verify", "both"), throttle=a.throttle,
                                sdbench=a.build == "sdbench")

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""m65video: lossless 320x200x256 video for the stock MEGA65.
+"""Juggle65: lossless 320x200x256 video for the stock MEGA65.
 
-  m65video.py encode INPUT -o OUT.M65 [options]   video file -> M65V stream
-  m65video.py info FILE.M65                       header and statistics
-  m65video.py verify FILE.M65 [--png DIR]         decode on the PC, check checksums
-  m65video.py player [-o PLAYER.PRG] [--file NAME] [--bench] [--verify-build]
-  m65video.py d81 OUT.D81 FILE.PRG...             put player(s) on a D81 image
+  juggle65.py encode INPUT -o OUT.JGL [options]   video file -> Juggle65 stream
+  juggle65.py info FILE.JGL                       header and statistics
+  juggle65.py verify FILE.JGL [--png DIR]         decode on the PC, check checksums
+  juggle65.py player [-o PLAYER.PRG] [--file NAME] [--bench] [--verify-build]
+  juggle65.py d81 OUT.D81 FILE.PRG...             put player(s) on a D81 image
 """
 import argparse
 import json
@@ -17,7 +17,7 @@ sys.path.insert(0, HERE)
 
 
 def cmd_encode(a):
-    from m65v.encoder import Options, encode
+    from jgl.encoder import Options, encode
     o = Options(fps=a.fps, scale=a.scale, par=a.par, start=a.start, duration=a.duration,
                 palette=a.palette, scene_threshold=a.scene_threshold, dither=a.dither,
                 tile_t=a.stabilise, pix_t=a.pixel_stabilise, audio=not a.no_audio,
@@ -26,13 +26,13 @@ def cmd_encode(a):
                 sd_rate=a.sd_rate * 1e6, rate_control=not a.no_rate_control,
                 checksums=a.checksums, display=a.display, title=a.title or "",
                 quiet=a.quiet)
-    out = a.output or os.path.splitext(os.path.basename(a.input))[0][:8].upper() + ".M65"
+    out = a.output or os.path.splitext(os.path.basename(a.input))[0][:8].upper() + ".JGL"
     rep = encode(a.input, out, o)
     if a.report:
         with open(a.report, "w") as f:
             json.dump(rep, f, indent=1)
     if a.player:
-        from m65v.player import build_player
+        from jgl.player import build_player
         name = os.path.basename(out).upper()
         prg = os.path.splitext(out)[0] + ".PRG"
         build_player(prg, name)
@@ -40,7 +40,7 @@ def cmd_encode(a):
 
 
 def cmd_info(a):
-    from m65v.format import unpack_header, SECTOR, CH_VIDEO, CH_AUDIO, CH_PALETTE, CH_FRAME
+    from jgl.format import unpack_header, SECTOR, CH_VIDEO, CH_AUDIO, CH_PALETTE, CH_FRAME
     data = open(a.file, "rb").read()
     h = unpack_header(data[:SECTOR])
     for k, v in h.items():
@@ -57,15 +57,15 @@ def cmd_info(a):
 
 
 def cmd_verify(a):
-    from m65v import refdec
-    from m65v.format import from_linear, regs_to_palette
+    from jgl import refdec
+    from jgl.format import from_linear, regs_to_palette
     data = open(a.file, "rb").read()
     n = 0
     for ev in refdec.decode(data, want_frames=bool(a.png)):
         if ev[0] == "frame":
             n += 1
             if a.png and (ev[1] % a.every == 0):
-                from m65v.png import write_png
+                from jgl.png import write_png
                 os.makedirs(a.png, exist_ok=True)
                 img = regs_to_palette(ev[3])[from_linear(ev[2])]
                 write_png(os.path.join(a.png, f"f{ev[1]:05d}.png"), img)
@@ -73,14 +73,14 @@ def cmd_verify(a):
 
 
 def cmd_player(a):
-    from m65v.player import build_player
+    from jgl.player import build_player
     build_player(a.output, a.file.upper(), bench=a.bench, verify=a.verify_build,
                  throttle=a.throttle)
     print(a.output)
 
 
 def cmd_d81(a):
-    from m65v.d81 import make_d81
+    from jgl.d81 import make_d81
     make_d81(a.output, a.files, a.label)
     print(a.output)
 
@@ -120,14 +120,14 @@ def main():
     v = sp.add_parser("verify"); v.add_argument("file"); v.add_argument("--png")
     v.add_argument("--every", type=int, default=25); v.set_defaults(func=cmd_verify)
     pl = sp.add_parser("player")
-    pl.add_argument("-o", "--output", default="M65VPLAY.PRG")
-    pl.add_argument("--file", default="VIDEO.M65", help="file name the player opens")
+    pl.add_argument("-o", "--output", default="JUGGLE65.PRG")
+    pl.add_argument("--file", default="VIDEO.JGL", help="file name the player opens")
     pl.add_argument("--bench", action="store_true", help="record per-frame timings")
     pl.add_argument("--verify-build", action="store_true", help="check frame checksums")
     pl.add_argument("--throttle", type=float, default=0, help="emulate an SD card of this many MB/s (for Xemu)")
     pl.set_defaults(func=cmd_player)
     d = sp.add_parser("d81"); d.add_argument("output"); d.add_argument("files", nargs="+")
-    d.add_argument("--label", default="M65VIDEO"); d.set_defaults(func=cmd_d81)
+    d.add_argument("--label", default="JUGGLE65"); d.set_defaults(func=cmd_d81)
     a = p.parse_args()
     a.func(a)
 

@@ -1,4 +1,4 @@
-"""Frame encoder: turns an indexed frame into M65V video ops.
+"""Frame encoder: turns an indexed frame into Juggle65 video ops.
 
 The decoder writes frame N into the back buffer, which still holds frame
 N-2; the front buffer (being displayed) holds frame N-1.  Every op runs at

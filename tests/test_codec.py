@@ -10,8 +10,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from m65v import codec, refdec                               # noqa: E402
-from m65v.format import (FB_SIZE, SECTOR, CHUNK_MAX, CH_VIDEO, CH_FRAME, CH_END,  # noqa: E402
+from jgl import codec, refdec                               # noqa: E402
+from jgl.format import (FB_SIZE, SECTOR, CHUNK_MAX, CH_VIDEO, CH_FRAME, CH_END,  # noqa: E402
                          CH_PALETTE, F_CHECKSUM, pack_header, frame_clock, palette_regs,
                          checksum, to_linear, from_linear, op_header)
 

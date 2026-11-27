@@ -1,5 +1,5 @@
-"""M65V container and bitstream definitions, shared by the encoder, the
-reference decoder and (by hand, see player/m65v.inc) the MEGA65 player.
+"""Juggle65 container and bitstream definitions, shared by the encoder, the
+reference decoder and (by hand, see player/juggle65.asm) the MEGA65 player.
 
 File layout
 -----------
@@ -24,7 +24,7 @@ W, H = 320, 200
 FB_SIZE = W * H                 # 64000
 STRIP = 8 * H                   # 1600 bytes per 8-pixel column strip
 
-# --- chip RAM layout used by the player (keep in sync with player/m65v.inc)
+# --- chip RAM layout used by the player (keep in sync with player/juggle65.asm)
 RING_BASE = 0x20000
 RING_SIZE = 0x20000             # 128 KB stream ring in banks 2-3
 FB_A = 0x40000
@@ -55,12 +55,12 @@ F_CHECKSUM = 0x10
 F_NTSC = 0x20                   # player switches the display to NTSC (60 Hz)
 F_PAL = 0x40                    # player switches the display to PAL (50 Hz)
 
-MAGIC = b"M65V"
+MAGIC = b"JUGL"
 VERSION = 1
 CPU_HZ = 40_500_000
 
 # Header, little-endian, at these offsets (the player reads them directly):
-#  $00 magic "M65V"   $04 version     $05 flags      $06 fps_num   $08 fps_den
+#  $00 magic "JUGL"   $04 version     $05 flags      $06 fps_num   $08 fps_den
 #  $0A frames (4)     $0E audio_rate  $12 audio_freq register (4)
 #  $16 audio_lead     $17 stream_len  $1B preroll    $1F chunk_max (2)
 #  $21 sid_load (2)   $23 sid_init    $25 sid_play   $27 sid_song  $28 sid_speed
@@ -178,7 +178,7 @@ def unpack_header(b):
             "sid_speed", "sid_len", "title", "clk_q", "clk_r", "clk_n"]
     h = dict(zip(keys, f))
     if h["magic"] != MAGIC:
-        raise ValueError("not an M65V file")
+        raise ValueError("not a Juggle65 file")
     h["title"] = h["title"].rstrip(b"\0").decode("ascii", "replace")
     return h
 

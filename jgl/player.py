@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ASM = os.path.join(HERE, "..", "player", "m65vplay.asm")
+ASM = os.path.join(HERE, "..", "player", "juggle65.asm")
 LINE_S = 0.02 / 312          # one PAL raster line (64.1 us)
 
 
@@ -45,7 +45,7 @@ def symbols(lbl_path):
     return syms
 
 
-def build_player(out_prg, filename="VIDEO.M65", bench=False, verify=False, throttle=0.0,
+def build_player(out_prg, filename="VIDEO.JGL", bench=False, verify=False, throttle=0.0,
                  sdbench=False):
     """Assemble and patch the file name.  Returns the symbol table."""
     out_prg = os.path.abspath(out_prg)
@@ -59,7 +59,7 @@ def build_player(out_prg, filename="VIDEO.M65", bench=False, verify=False, throt
     data = bytearray(open(out_prg, "rb").read())
     load = data[0] | (data[1] << 8)
     off = 2 + syms["fname"] - load
-    assert data[off:off + 9] == b"VIDEO.M65"
+    assert data[off:off + 9] == b"VIDEO.JGL"
     data[off:off + 64] = name.ljust(64, b"\0")
     with open(out_prg, "wb") as f:
         f.write(data)

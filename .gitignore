@@ -1,7 +1,7 @@
 # test output and encoded videos
 out/
-*.M65
-*.m65
+*.JGL
+*.jgl
 *.chunks
 *.PRG
 *.prg

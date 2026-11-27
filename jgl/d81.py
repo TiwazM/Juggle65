@@ -18,7 +18,7 @@ def petscii_name(name):
     return n.encode("ascii", "replace").ljust(16, b"\xa0")
 
 
-def make_d81(out, files, label="M65VIDEO", disk_id=b"65"):
+def make_d81(out, files, label="JUGGLE65", disk_id=b"65"):
     img = bytearray(TRACKS * SECTORS * SIZE)
     used = {(DIR_TRACK, s) for s in range(4)}
     free = [(t, s) for t in range(1, TRACKS + 1) if t != DIR_TRACK for s in range(SECTORS)]

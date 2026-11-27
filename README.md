@@ -1,14 +1,14 @@
-# m65video: lossless full-colour video for the stock MEGA65
+# Juggle65: lossless full-colour video for the stock MEGA65
 
 320×200, 256 colours, 25/30/50/60 fps, PCM sound or a SID tune, streamed
-from the SD card. The codec reproduces the indexed frames exactly. A
+from the SD card as `.JGL` files. The codec reproduces the indexed frames exactly. A
 45GS02 player written in ACME runs the decoding mostly on the DMAgic.
 
 | | |
 |---|---|
-| `m65video.py` | command-line tool: encode, inspect, verify, build the player, make a D81 |
-| `m65v/` | encoder (FFmpeg in, quantiser, frame coder, container, playback model, reference decoder) |
-| `player/m65vplay.asm` | the MEGA65 player (ACME 0.97) |
+| `juggle65.py` | command-line tool: encode, inspect, verify, build the player, make a D81 |
+| `jgl/` | encoder (FFmpeg in, quantiser, frame coder, container, playback model, reference decoder) |
+| `player/juggle65.asm` | the MEGA65 player (ACME 0.97) |
 | `tools/xemu_run.py` | runs the player in Xemu: verify, benchmark, screenshots, emulated SD card speed |
 | `tools/synth.py` | synthetic streams for decoder microbenchmarks |
 | `tests/` | codec round-trip tests, a test SID tune |
@@ -20,10 +20,10 @@ The Xemu tests also use mtools and the `m65rs` tool from MEGA65 Studio.
 ## Encode
 
 ```bash
-python3 m65video.py encode movie.mp4 -o MOVIE.M65 --fps 25 --player
+python3 juggle65.py encode movie.mp4 -o MOVIE.JGL --fps 25 --player
 ```
 
-This writes `MOVIE.M65` and a player `MOVIE.PRG` that opens that file. The
+This writes `MOVIE.JGL` and a player `MOVIE.PRG` that opens that file. The
 encoder decodes the result again and stops with an error if any frame
 differs. It also prints the SD rate the stream needs to play without a
 stall.
@@ -44,16 +44,16 @@ Options that matter:
 | `--checksums` | off | per-frame checksums, for the verifying player |
 | `--duration`, `--start` | | seconds |
 
-`python3 m65video.py info FILE.M65` shows the header and what the stream is
-made of. `python3 m65video.py verify FILE.M65 --png DIR` decodes it on the
+`python3 juggle65.py info FILE.JGL` shows the header and what the stream is
+made of. `python3 juggle65.py verify FILE.JGL --png DIR` decodes it on the
 PC and writes PNGs.
 
 ## Play on a MEGA65
 
-1. Copy `MOVIE.M65` to the SD card's FAT32 partition, in the root (or in
+1. Copy `MOVIE.JGL` to the SD card's FAT32 partition, in the root (or in
    the folder you mount D81 images from).
 2. Put the player on a disk image:
-   `python3 m65video.py d81 MOVIE.D81 MOVIE.PRG`, and copy that next to it.
+   `python3 juggle65.py d81 MOVIE.D81 MOVIE.PRG`, and copy that next to it.
 3. On the MEGA65: `MOUNT "MOVIE.D81"`, `DLOAD "MOVIE"`, `RUN`.
 
 The player takes the machine over (it needs the 128 KB ROM area for its
@@ -64,22 +64,22 @@ switches the display to PAL for 25/50 fps streams and to NTSC for 30/60.
 Player builds:
 
 ```bash
-python3 m65video.py player -o M65VPLAY.PRG --file VIDEO.M65   # plays VIDEO.M65
-python3 m65video.py player --verify-build ...  # checks every frame's checksum (needs --checksums)
-python3 m65video.py player --bench ...         # per-frame timings to attic RAM at $8000000
+python3 juggle65.py player -o JUGGLE65.PRG --file VIDEO.JGL   # plays VIDEO.JGL
+python3 juggle65.py player --verify-build ...  # checks every frame's checksum (needs --checksums)
+python3 juggle65.py player --bench ...         # per-frame timings to attic RAM at $8000000
 ```
 
-`acme -f cbm -DSDBENCH=1 -o SDBENCH.PRG player/m65vplay.asm` builds a
+`acme -f cbm -DSDBENCH=1 -o SDBENCH.PRG player/juggle65.asm` builds a
 player that only reads the file through the same SD path, as fast as it
 goes, and prints the card's speed. Use it on any large file named
-`VIDEO.M65`.
+`VIDEO.JGL`.
 
 ## Test in Xemu
 
 ```bash
-python3 tools/xemu_run.py MOVIE.M65 --build verify          # every frame's checksum on the MEGA65 side
-python3 tools/xemu_run.py MOVIE.M65 --build bench --throttle 2.0 --shots 4
-python3 tools/xemu_run.py MOVIE.M65 --build sdbench
+python3 tools/xemu_run.py MOVIE.JGL --build verify          # every frame's checksum on the MEGA65 side
+python3 tools/xemu_run.py MOVIE.JGL --build bench --throttle 2.0 --shots 4
+python3 tools/xemu_run.py MOVIE.JGL --build sdbench
 python3 -m unittest discover -s tests
 ```
 

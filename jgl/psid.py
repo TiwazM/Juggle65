@@ -2,7 +2,7 @@
 import struct
 from dataclasses import dataclass
 
-# Bank-0 memory the player itself occupies (see player/m65v.inc).  A tune
+# Bank-0 memory the player itself occupies (see player/juggle65.asm).  A tune
 # must lie entirely in the free ranges.
 FREE_RANGES = [(0x0400, 0x1FFF), (0x6000, 0xCFFF), (0xE000, 0xFFF9)]
 

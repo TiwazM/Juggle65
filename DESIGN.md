@@ -1,4 +1,4 @@
-# M65V: design, format and measurements
+# Juggle65: design, format and measurements
 
 ## What it had to do
 
@@ -95,11 +95,12 @@ codec reproduces them exactly, and the encoder proves it by decoding its own out
 
 ## File format (version 1)
 
-Sector 0 is the header (all little-endian); the chunk stream starts at byte 512.
+Files have the extension `.JGL`. Sector 0 is the header (all little-endian); the chunk
+stream starts at byte 512.
 
 | offset | size | field |
 |---|---|---|
-| `$00` | 4 | `"M65V"` |
+| `$00` | 4 | `"JUGL"` |
 | `$04` | 1 | version (1) |
 | `$05` | 1 | flags: 1 audio, 2 stereo, 4 16-bit audio, 8 SID, `$10` checksums, `$20` NTSC display, `$40` PAL display |
 | `$06` | 2+2 | frame rate numerator / denominator |
@@ -144,25 +145,25 @@ each further piece costing about 120 cycles. An SD sector costs about 1,600–2,
 
 ## Encoder
 
-`m65v/encoder.py`. FFmpeg decodes, converts the frame rate and scales (`fit`, `fill`,
+`jgl/encoder.py`. FFmpeg decodes, converts the frame rate and scales (`fit`, `fill`,
 `stretch`). A first pass finds scene cuts from coarse histograms and builds a k-means
 palette per scene (weighted RGB, sorted by luma, red reduced to 7 bits). The second pass
 quantises with a 64³ lookup table and 4×4 Bayer dither, then stabilises against the
-previous frame. The frame coder (`m65v/codec.py`) computes, with numpy, the run length
+previous frame. The frame coder (`jgl/codec.py`) computes, with numpy, the run length
 of every op kind at every position: SKIP, PREV, FILL, the best 3 MOVE offsets from a
 search over vertical and 8-pixel horizontal shifts, and the best 3 SELF offsets. A
 greedy parse then picks the op with the best saving in `bytes + λ·cycles`. Literal runs
 broken by short skips are merged into MASK ops where that is cheaper, and λ is raised
 until the frame fits its decode budget. Rate control uses a leaky bucket of the ring's
-fill level at the chosen SD rate. `m65v/sim.py` then replays the stream against the
+fill level at the chosen SD rate. `jgl/sim.py` then replays the stream against the
 player's timing (ring, SD rate, decode cost per chunk, vblank-aligned flips) and reports
-stalls and the lowest SD rate that plays without one. Finally `m65v/refdec.py`, which
+stalls and the lowest SD rate that plays without one. Finally `jgl/refdec.py`, which
 implements the player's exact semantics, decodes the file and every frame is compared
 with the quantiser's output.
 
 ## Player
 
-`player/m65vplay.asm`, about 3,000 lines of ACME, 5 KB of code.
+`player/juggle65.asm`, about 3,000 lines of ACME, 5 KB of code.
 
 * **Startup, while BASIC is still intact.** Hyppo `setname`/`findfile`/`openfile`/`readfile`
   read sector 0 of the file and the header; `$D681` gives its absolute sector. The player
@@ -200,7 +201,7 @@ with the quantiser's output.
 | audio rings | bytes written equal the stream's audio, mono 16-bit and stereo 8-bit, across wraps |
 | SID | play routine called exactly 100 times in 100 PAL frames |
 | real user path | MOUNT the D81, DLOAD, RUN: finds the video next to the image and plays |
-| missing file | prints "M65V: VIDEO FILE NOT FOUND IN THIS DIRECTORY", back to BASIC |
+| missing file | prints "JUGGLE65: VIDEO FILE NOT FOUND IN THIS DIRECTORY", back to BASIC |
 
 ## Benchmarks
 

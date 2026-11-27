@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Synthetic M65V streams for decoder microbenchmarks.
+"""Synthetic Juggle65 streams for decoder microbenchmarks.
 
-  synth.py OUT.M65 KIND [--frames N] [--oplen L]
+  synth.py OUT.JGL KIND [--frames N] [--oplen L]
 
 KIND: fill | lit | prev | move | self | mask | skip | mixed | still
 Every frame is made of ops of one kind and length L (default 32), covering
@@ -18,8 +18,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from m65v import codec, refdec                              # noqa: E402
-from m65v.format import (FB_SIZE, SECTOR, CHUNK_MAX, CH_VIDEO, CH_PALETTE, CH_FRAME,  # noqa: E402
+from jgl import codec, refdec                              # noqa: E402
+from jgl.format import (FB_SIZE, SECTOR, CHUNK_MAX, CH_VIDEO, CH_PALETTE, CH_FRAME,  # noqa: E402
                          CH_END, OP_SKIP, OP_LIT, OP_FILL, OP_PREV, OP_MOVE, OP_MASK,
                          OP_SELF, F_PAL, pack_header, frame_clock, palette_regs)
 
