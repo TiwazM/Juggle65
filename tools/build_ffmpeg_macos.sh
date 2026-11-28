@@ -15,7 +15,7 @@ cd "ffmpeg-$VER"
 ./configure --prefix="$PREFIX" \
   --enable-static --disable-shared --disable-doc --disable-debug --disable-ffplay \
   --disable-network --disable-autodetect \
-  --enable-zlib --enable-bzlib --enable-iconv --enable-audiotoolbox --enable-videotoolbox \
+  --enable-zlib --enable-bzlib --enable-audiotoolbox --enable-videotoolbox \
   --disable-encoders --enable-encoder=rawvideo,pcm_s16le \
   --disable-muxers --enable-muxer=rawvideo,pcm_s16le,avi \
   --disable-indevs --enable-indev=lavfi --disable-outdevs \
