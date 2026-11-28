@@ -72,7 +72,7 @@ pub struct Options {
     pub display: Display,
     pub title: String,
     pub lam: f64,
-    /// Denoise the source before quantising (0 = off; 4-8 for film or camera footage).
+    /// Denoise the source before quantising (0 = off; 3 by default, 6 for film or camera footage).
     pub denoise: f32,
 }
 
@@ -104,7 +104,7 @@ impl Default for Options {
             display: Display::Auto,
             title: String::new(),
             lam: 0.012,
-            denoise: 0.0,
+            denoise: 3.0,
         }
     }
 }
@@ -314,6 +314,7 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
     log!("pass 1: scenes and palettes ({:.3} fps, {:?})", fps.as_f64(), o.scale);
     let mut hists: Vec<Vec<f32>> = Vec::new();
     let mut samples: Vec<Vec<[u8; 3]>> = Vec::new();
+    let mut ffmpeg_errors = String::new();
     {
         let mut rd = VideoReader::open(
             input,
@@ -348,10 +349,16 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
                 emit!(Event::Preview { frame: n - 1, rgb });
             }
         }
+        if hists.is_empty() {
+            ffmpeg_errors = rd.errors();
+        }
     }
     let nframes = hists.len();
     if nframes == 0 {
-        bail!("no frames decoded");
+        if ffmpeg_errors.is_empty() {
+            bail!("no frames decoded");
+        }
+        bail!("no frames decoded; FFmpeg says: {ffmpeg_errors}");
     }
     let cuts = match o.palette {
         PaletteMode::Global => vec![0],

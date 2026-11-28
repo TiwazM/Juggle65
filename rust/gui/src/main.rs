@@ -642,7 +642,7 @@ impl App {
                 ui.add(egui::Slider::new(&mut o.dither, 0.0..=16.0).text("Dither"));
                 ui.add(egui::Slider::new(&mut o.denoise, 0.0..=12.0).text("Denoise")).on_hover_text(
                     "Smooths film grain and camera noise before quantising, so fewer pixels change from frame to frame. \
-                     Try 6 for film or camera footage; leave at 0 for clean computer graphics.",
+                     3 suits most videos; try 6 for grainy film or camera footage, 0 for pixel art.",
                 );
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut o.palette, PaletteMode::Scene, "Palette per scene");

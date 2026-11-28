@@ -181,6 +181,8 @@ pub fn scale_filter(info: &Info, mode: Scale, par: f64) -> String {
 pub struct VideoReader {
     child: Child,
     buf: Vec<u8>,
+    stderr: std::sync::Arc<std::sync::Mutex<String>>,
+    denoise: Option<crate::denoise::Denoiser>,
 }
 
 impl VideoReader {
@@ -194,20 +196,7 @@ impl VideoReader {
         duration: Option<f64>,
         denoise: f32,
     ) -> Result<VideoReader> {
-        // denoise: FFmpeg's hqdn3d at 320x200 (spatial d, temporal 1.5 d), so film
-        // grain and video noise do not change every pixel in every frame
-        let dn = if denoise > 0.0 {
-            let d = denoise;
-            format!(",hqdn3d={:.2}:{:.2}:{:.2}:{:.2}", d, d * 0.75, d * 1.5, d * 1.125)
-        } else {
-            String::new()
-        };
-        let vf = format!(
-            "fps={}/{},{}{dn},format=rgb24",
-            fps.0,
-            fps.1,
-            scale_filter(info, mode, par)
-        );
+        let vf = format!("fps={}/{},{},format=rgb24", fps.0, fps.1, scale_filter(info, mode, par));
         let mut c = command("ffmpeg")?;
         c.args(["-v", "error", "-nostdin"]);
         if let Some(s) = start {
@@ -218,12 +207,40 @@ impl VideoReader {
             c.args(["-t", &d.to_string()]);
         }
         c.args(["-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
-        c.stdout(Stdio::piped()).stderr(Stdio::null());
-        let child = c.spawn().context("starting ffmpeg")?;
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().context("starting ffmpeg")?;
+        // collect FFmpeg's messages, so a failure can say why
+        let stderr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(mut e) = child.stderr.take() {
+            let sink = stderr.clone();
+            std::thread::spawn(move || {
+                let mut s = String::new();
+                let _ = e.read_to_string(&mut s);
+                if let Ok(mut g) = sink.lock() {
+                    *g = s;
+                }
+            });
+        }
         Ok(VideoReader {
             child,
             buf: vec![0u8; W * H * 3],
+            stderr,
+            denoise: (denoise > 0.0).then(|| crate::denoise::Denoiser::new(denoise)),
         })
+    }
+
+    /// What FFmpeg reported (once it has finished), trimmed.
+    pub fn errors(&mut self) -> String {
+        let _ = self.child.wait();
+        for _ in 0..50 {
+            if let Ok(g) = self.stderr.lock() {
+                if !g.is_empty() {
+                    return g.trim().to_string();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        String::new()
     }
 
     /// The next frame, or None at the end.
@@ -240,6 +257,9 @@ impl VideoReader {
                 return Ok(None);
             }
             got += n;
+        }
+        if let Some(d) = &mut self.denoise {
+            d.apply(&mut self.buf);
         }
         Ok(Some(&self.buf))
     }

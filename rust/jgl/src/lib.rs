@@ -6,6 +6,7 @@
 
 pub mod codec;
 pub mod d81;
+pub mod denoise;
 pub mod encoder;
 pub mod format;
 pub mod media;

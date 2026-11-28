@@ -67,8 +67,8 @@ enum Cmd {
         /// Ordered dither strength, 0 = off
         #[arg(long, default_value_t = 8.0)]
         dither: f32,
-        /// Denoise the source first (0 = off; 4-8 for film or camera footage)
-        #[arg(long, default_value_t = 0.0)]
+        /// Denoise the source first (0 = off; 6 suits film or camera footage)
+        #[arg(long, default_value_t = 3.0)]
         denoise: f32,
         /// Tile stabilisation threshold
         #[arg(long, default_value_t = 4.0)]

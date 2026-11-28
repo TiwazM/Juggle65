@@ -26,16 +26,19 @@ other `.JGL`, opened or dropped on the window; picture only), and writes the vid
 (`.JGL`), the player (`.PRG`) and a disk image holding the player (`.D81`).
 The same encoder is also a command-line tool, `juggle65`, with the options of
 `juggle65.py` below and no need for Python (the 62 s test clip: 13 s at
-25 fps, 32 s at 50 fps, against 18 s and 37 s in Python). Both encoders make
-streams of the same size and the same playback timing.
+25 fps, 32 s at 50 fps, against 18 s and 37 s in Python). With denoise off
+(`--denoise 0`; the Python encoder has none) both encoders make streams of the
+same size and the same playback timing.
 
-The app and `juggle65` also have a **Denoise** setting (`--denoise`, FFmpeg's
-hqdn3d at 320×200). Film grain and camera noise change nearly every pixel in
-every frame, which the SD card cannot carry at 25 fps, so rate control then
-keeps whole 8×8 tiles from the previous frame and the picture gets blocky.
-On a 1987 music video, denoise 6 cut the data the video needs by 14% and the
-frames that needed heavy stabilisation by 40%. Leave it at 0 for clean
-computer graphics.
+The app and `juggle65` also smooth the picture before quantising
+(**Denoise**, `--denoise`, 3 by default; 0 turns it off). Film grain and
+camera noise change nearly every pixel in every frame, which the SD card
+cannot carry at 25 fps, so rate control then keeps whole 8×8 tiles from the
+previous frame and the picture gets blocky. The denoiser is the encoder's own
+(edge-preserving smoothing in space and time), so it works the same with any
+FFmpeg. On a 1987 music video, 3 cut the data the video needs by 9% and 6 by
+19%; on the clean CG test clip, 3 cut it by 6% with no visible change. Try 6
+for grainy footage.
 
 Builds for macOS (Apple silicon), Windows and Linux come from GitHub Actions
 (`.github/workflows/app.yml`), each with an LGPL build of FFmpeg inside; a tag
