@@ -30,6 +30,8 @@ def assemble(out_prg, bench=False, verify=False, throttle=0.0, labels=None, sdbe
         args.append(f"-DTHROTTLE={throttle_ticks(throttle)}")
     if sdbench:
         args.append("-DSDBENCH=1")
+    # extra assembler settings for experiments, e.g. JGL_ASM_DEFINES="-DCPU_MAX=32"
+    args += os.environ.get("JGL_ASM_DEFINES", "").split()
     args.append(os.path.abspath(ASM))
     r = subprocess.run(args, capture_output=True, text=True, cwd=os.path.dirname(ASM))
     if r.returncode:

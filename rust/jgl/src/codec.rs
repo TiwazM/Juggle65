@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 
 // Decode cost model (CPU cycles at 40.5 MHz), measured with the player.
 pub fn op_cyc(op: u8) -> u32 {
+    if let Some(t) = cost_override() {
+        return t[op as usize].0;
+    }
     match op {
         OP_SKIP => 125,
         OP_FILL | OP_PREV => 295,
@@ -18,6 +21,44 @@ pub fn op_cyc(op: u8) -> u32 {
         OP_MASK => 597,
         _ => 0,
     }
+}
+
+/// Cycles a byte after the fixed cost.
+pub fn op_per_byte(op: u8) -> f64 {
+    if let Some(t) = cost_override() {
+        return t[op as usize].1;
+    }
+    if op == OP_FILL {
+        1.0
+    } else {
+        2.0
+    }
+}
+
+/// Experiments only: JGL_OP_COSTS="skip,fill,prev,move,self,lit,mask,fillb,copyb"
+/// (fixed cycles per op kind, then cycles a byte for fills and copies).
+fn cost_override() -> Option<&'static [(u32, f64); 8]> {
+    static T: std::sync::OnceLock<Option<[(u32, f64); 8]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let v: Vec<f64> = std::env::var("JGL_OP_COSTS")
+            .ok()?
+            .split(',')
+            .filter_map(|x| x.trim().parse().ok())
+            .collect();
+        if v.len() != 9 {
+            return None;
+        }
+        let mut t = [(0u32, v[8]); 8];
+        t[OP_SKIP as usize] = (v[0] as u32, 0.0);
+        t[OP_FILL as usize] = (v[1] as u32, v[7]);
+        t[OP_PREV as usize] = (v[2] as u32, v[8]);
+        t[OP_MOVE as usize] = (v[3] as u32, v[8]);
+        t[OP_SELF as usize] = (v[4] as u32, v[8]);
+        t[OP_LIT as usize] = (v[5] as u32, v[8]);
+        t[OP_MASK as usize] = (v[6] as u32, v[8]);
+        Some(t)
+    })
+    .as_ref()
 }
 pub const CYC_PIECE: u32 = 120;
 pub const CYC_CHUNK: u32 = 400;
@@ -30,7 +71,7 @@ pub fn op_cycles(op: u8, n: usize) -> u32 {
         return op_cyc(OP_SKIP);
     }
     let pieces = n.div_ceil(DMA_PIECE) as u32;
-    op_cyc(op) + if op == OP_FILL { 1 } else { 2 } * n as u32 + (pieces.max(1) - 1) * CYC_PIECE
+    op_cyc(op) + (op_per_byte(op) * n as f64).round() as u32 + (pieces.max(1) - 1) * CYC_PIECE
 }
 
 fn arg_bytes(op: u8) -> usize {
@@ -79,6 +120,9 @@ pub struct EncParams {
     pub use_mask: bool,
     pub mask_gap: usize,
     pub min_count: usize,
+    /// Also search every offset for exact matches (MOVE from the previous
+    /// frame within +-32 KB, SELF from earlier in this frame).
+    pub search: bool,
 }
 
 impl Default for EncParams {
@@ -90,6 +134,7 @@ impl Default for EncParams {
             use_mask: true,
             mask_gap: 12,
             min_count: 192,
+            search: false,
         }
     }
 }
@@ -205,7 +250,7 @@ pub fn encode_frame(t: &[u8], b: &[u8], f: &[u8], prm: &EncParams) -> (Vec<Op>, 
     let mut best_k = vec![-1i16; n];
     for (k, (op, _d, runs)) in cands.iter().enumerate() {
         let arg = arg_bytes(*op) as f64;
-        let per = if *op == OP_FILL { 1.0 } else { 2.0 };
+        let per = op_per_byte(*op);
         let base = op_cyc(*op) as f64;
         for i in 0..n {
             let r = runs[i];
@@ -233,6 +278,97 @@ pub fn encode_frame(t: &[u8], b: &[u8], f: &[u8], prm: &EncParams) -> (Vec<Op>, 
         }
     }
 
+    // matches at any offset: the longest exact match in the previous frame
+    // (MOVE, offset within +-32 KB) and earlier in this frame (SELF, no overlap)
+    let mut hm_len = vec![0u32; 0];
+    let mut hm_d = vec![0i32; 0];
+    if prm.search {
+        hm_len = vec![0u32; n];
+        hm_d = vec![0i32; n];
+        const MM: usize = 4; // shortest match
+        const SCAN: usize = 8; // candidates looked at per position
+        const MAXLEN: usize = 4096;
+        let key = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let mut fmap: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::with_capacity(n);
+        for j in 0..n - MM + 1 {
+            fmap.entry(key(f, j)).or_default().push(j as u32);
+        }
+        let mut tmap: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::with_capacity(n);
+        let match_len = |src: &[u8], j: usize, i: usize, cap: usize| -> usize {
+            let mut m = 0;
+            let lim = cap.min(n - i).min(src.len() - j).min(MAXLEN);
+            while m < lim && src[j + m] == t[i + m] {
+                m += 1;
+            }
+            m
+        };
+        let save = |op: u8, l: usize| -> f64 {
+            let l = l as f64;
+            let hdr = if l <= 29.0 {
+                1.0
+            } else if l <= 285.0 {
+                2.0
+            } else {
+                3.0
+            };
+            let cyc = op_cyc(op) as f64
+                + op_per_byte(op) * l
+                + ((l / DMA_PIECE as f64).ceil() - 1.0).max(0.0) * CYC_PIECE as f64;
+            l * lit_unit - hdr - 2.0 - lam * cyc
+        };
+        for i in 0..n {
+            if i + MM <= n && !eq_b[i] {
+                let k = key(t, i);
+                let mut best = (0usize, 0i32, 0u8);
+                if let Some(v) = fmap.get(&k) {
+                    // nearest positions first
+                    let p = v.partition_point(|&j| (j as usize) < i);
+                    let (mut lo, mut hi, mut seen) = (p, p, 0);
+                    while seen < SCAN && (lo > 0 || hi < v.len()) {
+                        let pick_hi = hi < v.len() && (lo == 0 || (v[hi] as usize - i) <= (i - v[lo - 1] as usize));
+                        let j = if pick_hi {
+                            hi += 1;
+                            v[hi - 1] as usize
+                        } else {
+                            lo -= 1;
+                            v[lo] as usize
+                        };
+                        seen += 1;
+                        let d = j as i64 - i as i64;
+                        if !(-32768..=32767).contains(&d) {
+                            continue;
+                        }
+                        let m = match_len(f, j, i, usize::MAX);
+                        if m > best.0 {
+                            best = (m, d as i32, OP_MOVE);
+                        }
+                    }
+                }
+                if let Some(v) = tmap.get(&k) {
+                    for &j in v.iter().rev().take(SCAN) {
+                        let d = i - j as usize;
+                        let m = match_len(t, j as usize, i, d);
+                        if m > best.0 {
+                            best = (m, d as i32, OP_SELF);
+                        }
+                    }
+                }
+                if best.0 >= MM {
+                    let s = save(best.2, best.0);
+                    if s > best_s[i] {
+                        best_s[i] = s;
+                        best_k[i] = if best.2 == OP_MOVE { -2 } else { -3 };
+                        hm_len[i] = best.0 as u32;
+                        hm_d[i] = best.1;
+                    }
+                }
+            }
+            if i + MM <= n {
+                tmap.entry(key(t, i)).or_default().push(i as u32);
+            }
+        }
+    }
+
     // splitting a literal run costs a new header and an extra op
     let split_pen = 1.0 + lam * op_cyc(OP_LIT) as f64;
     let ok: Vec<bool> = best_s.iter().map(|&s| s > split_pen).collect();
@@ -244,6 +380,13 @@ pub fn encode_frame(t: &[u8], b: &[u8], f: &[u8], prm: &EncParams) -> (Vec<Op>, 
     let mut ops: Vec<Op> = Vec::new();
     let mut i = 0;
     while i < n {
+        if ok[i] && best_k[i] < -1 {
+            let op = if best_k[i] == -2 { OP_MOVE } else { OP_SELF };
+            let l = (hm_len[i] as usize).min(n - i);
+            ops.push(Op::new(op, l, hm_d[i]));
+            i += l;
+            continue;
+        }
         if ok[i] {
             let (op, d, runs) = &cands[best_k[i] as usize];
             let l = (runs[i] as usize).min(n - i);
@@ -515,6 +658,30 @@ mod tests {
                 &noise,
                 &EncParams {
                     lam,
+                    ..Default::default()
+                },
+            );
+        }
+        // the same with the any-offset match search
+        let srch = EncParams {
+            search: true,
+            ..Default::default()
+        };
+        round_trip(&noise, &zeros, &zeros, &srch);
+        round_trip(&sparse, &noise, &noise, &srch);
+        round_trip(&to_linear(&moved), &noise, &f, &srch);
+        round_trip(&fills, &noise, &zeros, &srch);
+        // repeated patterns, so SELF and MOVE matches at odd offsets are found
+        let pat: Vec<u8> = (0..FB_SIZE).map(|i| ((i * 37 / 13) % 23) as u8).collect();
+        let pat2: Vec<u8> = (0..FB_SIZE).map(|i| (((i + 5) * 37 / 13) % 23) as u8).collect();
+        for lam in [0.0, 0.003, 0.012] {
+            round_trip(
+                &pat,
+                &noise,
+                &pat2,
+                &EncParams {
+                    lam,
+                    search: true,
                     ..Default::default()
                 },
             );

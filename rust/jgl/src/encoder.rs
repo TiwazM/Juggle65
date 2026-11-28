@@ -76,6 +76,8 @@ pub struct Options {
     /// detailed, central parts (0 = treat all alike; 1, the default, loosens the
     /// thresholds of the less important half of the tiles up to 4x).
     pub focus: f32,
+    /// Search every offset for exact matches to copy (MOVE/SELF): smaller streams, more decode work.
+    pub match_search: bool,
     /// Smallest stabilisation region: 8 (whole 8x8 tiles), 4 (also 8x4 halves) or 2 (also 8x2).
     pub stab_block: u8,
     /// Denoise the source before quantising (0 = off; 3 by default, 6 for film or camera footage).
@@ -113,6 +115,7 @@ impl Default for Options {
             denoise: 3.0,
             stab_block: 2,
             focus: 1.0,
+            match_search: false,
         }
     }
 }
@@ -626,6 +629,7 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
                     &bufs[fi],
                     &EncParams {
                         lam,
+                        search: o.match_search,
                         ..Default::default()
                     },
                 )

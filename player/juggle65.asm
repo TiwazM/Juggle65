@@ -1143,6 +1143,7 @@ clear_buffers:
 !zone audio
 audio_init:
     lda #0
+    sta sync_on
     sta $d720
     sta $d730
     sta $d740
@@ -1215,6 +1216,7 @@ audio_init:
     jsr audio_freq_on
     lda #$80                ; audio DMA on (through the mixer)
     sta $d711
+    jsr sync_init
     ; silence in the rings
     ldx #JT_CLR
     lda #3
@@ -2641,7 +2643,7 @@ vblank:
     bpl .due
     ldq itmp                ; not yet: the clock moves on
     stq clock
-    rts
+    jmp sync_tick
 .due:
     lda frame_ready
     bne .flip
@@ -2694,6 +2696,11 @@ vblank:
     bit aud_on
     bpl .adv
     jsr audio_start
+    lda #0
+    sta sync_exp
+    sta sync_exp+1
+    sta sync_exp+2
+    sta sync_exp+3
     lda #$80
     sta aud_run
     bra .adv
@@ -2701,10 +2708,11 @@ vblank:
     ldq itmp
     stq clock
     bit aud_run             ; resume after a stall
-    bvc .adv
+    bvc +
     jsr audio_freq_on
     lda #$80
     sta aud_run
++   jsr sync_tick           ; then the sound follows the clock
 .adv:
     clc                     ; due += clk_q + clk_r/clk_n
     ldq due
@@ -3448,6 +3456,172 @@ msg_sdb:    !scr "sd read speed (kb/s): ", 0
 msg_sdb2:   !scr "sectors read: ", 0
 msg_sdb3:   !scr "video frames taken: ", 0
 }
+
+; =============================================================================
+; sound follows the picture.  The player counts time in vblanks of vb_cyc CPU
+; cycles, but a display's real period can differ (an R6 in PAL mode runs 0.16%
+; fast: 624 lines, not 625), and the sound DMA can lose time under load.  Over
+; minutes the sound ring would over- or underflow.  So at every vblank where the
+; clock moves, the position the sound should have reached advances by the bytes
+; of one vblank; the DMA's real position is compared with it, and the sound rate
+; is set to nominal - error / 8 (bytes), at most 0.8% off: a time constant of
+; about 2 s, a steady error of a few milliseconds.
+; =============================================================================
+!zone sync
+sync_init:                  ; after audio_init has set aud_freq and the DMA up
+    ; sync_bpv = vb_cyc * aud_freq * bytes per sample / 256, by the math unit
+    ldx #3
+-   lda vb_cyc,x
+    sta $d770,x             ; MULTINA
+    dex
+    bpl -
+    lda aud_freq
+    sta $d774               ; MULTINB
+    lda aud_freq+1
+    sta $d775
+    lda aud_freq+2
+    sta $d776
+    lda #0
+    sta $d777
+    lda ctrl_val
+    and #$01                ; 16 bit ($c3): two bytes a sample
+    beq +
+    asl $d774
+    rol $d775
+    rol $d776
+    rol $d777
++   ldx #3
+-   lda $d779,x             ; MULTOUT >> 8
+    sta sync_bpv,x
+    dex
+    bpl -
+    ; limit: aud_freq / 128
+    lda aud_freq+1
+    sta sync_lim
+    lda aud_freq+2
+    sta sync_lim+1
+    lda aud_freq
+    asl
+    rol sync_lim
+    rol sync_lim+1
+    lda #$80
+    sta sync_on
+    rts
+
+sync_tick:                  ; in the vblank interrupt, where the clock moves
+    bit sync_on
+    bmi +
+    rts
++   clc                     ; the expected position, 16.16 bytes in the ring
+    lda sync_exp
+    adc sync_bpv
+    sta sync_exp
+    lda sync_exp+1
+    adc sync_bpv+1
+    sta sync_exp+1
+    lda sync_exp+2
+    adc sync_bpv+2
+    sta sync_exp+2
+    lda sync_exp+3
+    adc sync_bpv+3
+    cmp #>AUD_BYTES         ; wraps at the ring end
+    bcc +
+    sbc #>AUD_BYTES
++   sta sync_exp+3
+    bit aud_run             ; only while the sound plays (not before, not paused)
+    bvs +
+    bmi .run
++   rts
+.run:
+-   lda $d72a               ; channel 0's position (read until stable)
+    ldx $d72b
+    cmp $d72a
+    bne -
+    sec                     ; e = position - expected, in -$3000..$2fff
+    sbc #<AUD_L
+    sta itmp
+    txa
+    sbc #>AUD_L
+    sta itmp+1
+    sec
+    lda itmp
+    sbc sync_exp+2
+    sta itmp
+    lda itmp+1
+    sbc sync_exp+3
+    bmi .neg
+    cmp #$30
+    bcc .e
+    sbc #$60
+    bra .e
+.neg:
+    cmp #$d0
+    bcs .e
+    clc
+    adc #$60
+.e:
+    sta itmp+1
+    ldx #3                  ; d = e / 8
+-   lda itmp+1
+    cmp #$80
+    ror itmp+1
+    ror itmp
+    dex
+    bne -
+    ; clamp to +-sync_lim
+    lda itmp+1
+    bmi .dneg
+    lda itmp
+    cmp sync_lim
+    lda itmp+1
+    sbc sync_lim+1
+    bcc .apply
+    lda sync_lim
+    sta itmp
+    lda sync_lim+1
+    sta itmp+1
+    bra .apply
+.dneg:
+    clc                     ; d + lim < 0: too far
+    lda itmp
+    adc sync_lim
+    lda itmp+1
+    adc sync_lim+1
+    bpl .apply
+    sec
+    lda #0
+    sbc sync_lim
+    sta itmp
+    lda #0
+    sbc sync_lim+1
+    sta itmp+1
+.apply:
+    ; rate = aud_freq - d (d > 0: the sound is ahead, so slower)
+    lda itmp+1              ; sign-extend d into itmp+2
+    and #$80
+    beq +
+    lda #$ff
++   sta itmp+2
+    sec
+    lda aud_freq
+    sbc itmp
+    sta $d724
+    sta $d744
+    lda aud_freq+1
+    sbc itmp+1
+    sta $d725
+    sta $d745
+    lda aud_freq+2
+    sbc itmp+2
+    sta $d726
+    sta $d746
+.out:
+    rts
+
+sync_on:    !byte 0         ; bit 7: the file has sound
+sync_bpv:   !32 0           ; sound bytes per vblank, 16.16
+sync_exp:   !32 0           ; where the sound should be, 16.16 bytes into the ring
+sync_lim:   !word 0         ; largest change of the rate register
 
 ; =============================================================================
 ; data

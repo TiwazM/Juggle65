@@ -70,6 +70,12 @@ enum Cmd {
         /// Stabilise still, flat background before moving, detailed, central parts (0 = off)
         #[arg(long, default_value_t = 1.0)]
         focus: f32,
+        /// Search every offset for exact matches to copy (smaller streams, more decode work)
+        #[arg(long)]
+        match_search: bool,
+        /// Decode cost weight (bytes per 1000 CPU cycles); lower = smaller streams, slower decoding
+        #[arg(long, default_value_t = 12.0)]
+        lam: f64,
         /// Smallest stabilisation region: 8 (8x8 tiles), 4 (also 8x4) or 2 (also 8x2)
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(2..=8))]
         stab_block: u8,
@@ -208,6 +214,8 @@ fn main() -> Result<()> {
             denoise,
             stab_block,
             focus,
+            match_search,
+            lam,
             stabilise,
             pixel_stabilise,
             stabilise_max,
@@ -247,6 +255,8 @@ fn main() -> Result<()> {
                 denoise,
                 stab_block,
                 focus,
+                match_search,
+                lam: lam / 1000.0,
                 tile_t: stabilise,
                 tile_max: stabilise_max,
                 pix_t: pixel_stabilise,

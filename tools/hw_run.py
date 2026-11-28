@@ -63,6 +63,8 @@ def main():
     ap.add_argument("--poll", type=float, default=2.0)
     ap.add_argument("--ntsc", action="store_true", help="the stream is NTSC (bench timing)")
     ap.add_argument("--no-reset", action="store_true")
+    ap.add_argument("--audio-watch", action="store_true",
+                    help="also log the audio DMA play position and the player's write position at every poll")
     ap.add_argument("--json")
     a = ap.parse_args()
 
@@ -77,9 +79,22 @@ def main():
     res = {"prg": a.prg, "build": a.build}
     last = None
     b = b""
+    watch = []
     while True:
         time.sleep(a.poll)
         b = mem(BP, 256)
+        if a.audio_watch:
+            cur = mem(0xFFD372A, 3)
+            play = (cur[0] | cur[1] << 8) - 0x2000          # offset in the 24 KB left ring
+            fr = mem(0xFFD3724, 3)                          # the rate the sound sync has set
+            freq = fr[0] | fr[1] << 8 | fr[2] << 16
+            awp = u16(b, 0x4A)
+            gap = (awp - play) % 0x6000
+            watch.append({"t": round(time.time() - t0, 2), "frame": u16(b, OFF["frame_no"]),
+                          "shown": u16(b, OFF["shown"]), "stalls": u16(b, OFF["stalls"]),
+                          "play": play, "write": awp, "gap": gap, "freq": freq})
+            print(f"\n    t {time.time() - t0:6.1f}s shown {u16(b, OFF['shown']):5d} play {play:5d} write {awp:5d} "
+                  f"gap {gap:5d} bytes rate {freq}", end="", file=sys.stderr, flush=True)
         fn, shown, stalls = u16(b, OFF["frame_no"]), u16(b, OFF["shown"]), u16(b, OFF["stalls"])
         state = (fn, shown, stalls, b[OFF["errcode"]])
         if state != last:
@@ -95,6 +110,8 @@ def main():
             res["timeout"] = a.build != "plain"
             break
     print(file=sys.stderr)
+    if a.audio_watch:
+        res["audio_watch"] = watch
     res.update(frames_decoded=u16(b, OFF["frame_no"]), shown=u16(b, OFF["shown"]),
                stall_vblanks=u16(b, OFF["stalls"]), vblanks=u16(b, OFF["vbl"]),
                sectors=u32(b, OFF["sectors"]), errcode=b[OFF["errcode"]],

@@ -79,6 +79,9 @@ def main():
     ap.add_argument("kind")
     ap.add_argument("--frames", type=int, default=100)
     ap.add_argument("--oplen", type=int, default=32)
+    ap.add_argument("--cover", type=int, default=FB_SIZE,
+                    help="the ops cover only the first COVER bytes; the rest is one SKIP "
+                         "(keeps a frame short enough for the bench build's 16-bit timer)")
     a = ap.parse_args()
     rng = np.random.default_rng(1)
     pal = np.stack([np.arange(256)] * 3, 1).astype(np.uint8)
@@ -96,6 +99,14 @@ def main():
         if n == 0:
             put(CH_PALETTE, palette_regs(pal))
         ops = frame_ops(a.kind, n, a.oplen, T, B, F, rng)
+        if a.cover < FB_SIZE:
+            kept, p = [], 0
+            for o in ops:
+                if p + o[1] > a.cover:
+                    break
+                kept.append(o)
+                p += o[1]
+            ops = kept + [(OP_SKIP, FB_SIZE - p, None)]
         if a.kind != "mask":
             new = apply(ops, B, F)
         else:
@@ -117,7 +128,7 @@ def main():
     k = 0
     for ev in refdec.decode(data, want_frames=False):
         k += ev[0] == "frame"
-    nops = (FB_SIZE + a.oplen - 1) // a.oplen
+    nops = (min(a.cover, FB_SIZE) + a.oplen - 1) // a.oplen
     print(f"{a.out}: {a.frames} frames, {nops} {a.kind} ops of {a.oplen} bytes a frame, "
           f"{len(data) / 1e6:.2f} MB, decoded {k}")
 

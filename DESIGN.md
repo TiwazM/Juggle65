@@ -39,8 +39,11 @@ These facts come from the MEGA65 user guide and the mega65-core VHDL (`viciv.vhd
   colours) whatever bank is selected.
 * **Clocks.** The CPU's 40.5 MHz and the 27 MHz pixel clock come from one PLL. A PAL
   frame (864×625 pixels) is exactly 810,000 CPU cycles and an NTSC frame (858×525)
-  exactly 675,675. **The vertical blank is therefore an exact clock.** The audio DMA
-  advances by `freq / 2^24` samples a CPU cycle, so it is locked to the same clock.
+  exactly 675,675, so on paper the vertical blank is an exact clock. The audio DMA
+  advances by `freq / 2^24` samples a CPU cycle, so it would be locked to the same
+  clock. **In practice an R6 in PAL mode draws 624 lines a frame, not 625** (0.16% fast;
+  see *On a MEGA65 R6*), and the audio DMA can drop samples under heavy DMA load, so the
+  player measures the sound position instead of trusting either.
 * **Audio DMA.** There are four channels: 0/1 go left, 2/3 right, and each has a
   volume for the opposite side. 8- or 16-bit signed samples are read from chip RAM,
   looping over `[base, top)`, with only the low 16 bits of the address compared.
@@ -83,11 +86,19 @@ buffer, which holds frame N−1 (PREV/MOVE), and to the part of frame N already 
 
 **The master clock is the vertical blank.** The raster interrupt (line 254) adds the
 display's exact cycles per frame to a clock and flips when the next frame is due. If
-that frame is not decoded yet, the clock stops and the audio DMA frequency is set to 0.
-Both resume together, so sound and picture cannot drift apart. The encoder picks an
-audio rate whose DMA register value gives a rate within 1 ppm of a whole number of Hz
-(22050 is requested, 22018 is used) and resamples to it, so the audio cannot drift
-against the frame clock either. 30 and 60 fps are encoded at 29.97/59.94 and the player
+that frame is not decoded yet, the clock stops and the audio DMA frequency is set to 0;
+both resume together. The encoder picks an audio rate whose DMA register value gives a
+rate within 1 ppm of a whole number of Hz (22050 is requested, 22018 is used) and
+resamples to it.
+
+**The sound follows the picture.** The display's real frame period can differ from the
+nominal one, so at every vertical blank where the clock moves, the player also advances
+the position the sound should have reached (bytes per frame worked out once with the
+hardware multiplier, in 16.16 fixed point), reads audio channel 0's real position and
+sets the sound rate to nominal − error / 8, at most 0.8% off: a time constant of about
+2 s and a steady error of about 100 bytes (3 ms). A start-up calibration (timing a
+silent fast channel over 128 frames) was tried first; it overcorrected on the R6,
+because a fast channel loses samples under load. 30 and 60 fps are encoded at 29.97/59.94 and the player
 switches the display to NTSC. 25 and 50 fps are encoded for PAL.
 
 **Lossy step separate from the codec.** The quantiser (per-scene k-means palette,
@@ -311,6 +322,20 @@ card's `JUGGLE65` folder).
   72 units off, seen as blocks). On an NTSC machine a 25 fps stream switches the display
   to 50 Hz while it plays; 30 fps (561 KB/s) is the choice for a display that only takes
   60 Hz.
+* **An R6's PAL display runs 0.16% fast**: 624 lines a frame, not 625. Counting
+  frames as 810,000 cycles, the picture ran ahead of the sound until, after about 56 s
+  of a 16.67 fps clip, the 24 KB sound ring was lapped and the sound broke up. Logging
+  the audio DMA position against the player's write position every 0.7 s through 85 s of
+  that clip (`hw_run.py --audio-watch`):
+
+| player | sound gap (bytes written − played) |
+|---|---|
+| frames counted as nominal | grows 68 bytes/s (16,232–23,562): laps the ring in about a minute |
+| start-up calibration of the sound rate | shrinks 175 bytes/s (256–24,470): overcorrected |
+| sound follows the picture (closed loop) | **+0.6 bytes/s (14,954–17,968): flat** |
+
+  The loop settled on a rate register of 9135.6 for a nominal 9121 within 5 s and held
+  it: a ratio of 1.0016007, within 2 ppm of 625 / 624. The sound plays 3 cents sharp.
 * **NTSC on an R6 has no raster lines 0–7**: the VIC-II counter runs from about 8 to 262.
   A wait for line 0 hangs (the bench build's DMA probe did); the player waits for line
   100 instead.
@@ -337,8 +362,9 @@ card's `JUGGLE65` folder).
   core with faster SD access would let `--sd-rate` go up.
 * PAL/NTSC switching through `$D06F`, and the timing on non-standard cores (for
   example a 720p HDMI build).
-* Sound has only been checked as data in Xemu: ring contents and register set-up.
-  Mono PCM uses channel 0 sent to both sides. A mono SID tune writes only the left SID
+* Sound is checked as data in Xemu (ring contents, register set-up) and for drift on
+  an R6 in PAL mode (85 s, see *On a MEGA65 R6*); NTSC timing on an R6 is not measured
+  yet, but the sound loop does not depend on it. Mono PCM uses channel 0 sent to both sides. A mono SID tune writes only the left SID
   pair.
 * PSID only (no RSID or tunes that install their own interrupt), and illegal NMOS
   opcodes will not run on the 45GS02.
