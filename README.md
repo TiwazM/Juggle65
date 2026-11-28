@@ -34,15 +34,15 @@ Options that matter:
 
 | option | default | |
 |---|---|---|
-| `--fps` | 25 | 25, 50 (PAL display); 30, 60 (NTSC: 29.97/59.94); `30x`/`60x` exact |
+| `--fps` | 25 | 25, 50 (PAL display); 30, 60 (NTSC: 29.97/59.94); `30x`/`60x` exact. 25 or 30 suit the current core's card speed best: at 50/60 fps busy scenes need rate control, which shows as blocks |
 | `--scale` | fit | `fit` (letterbox), `fill` (crop), `stretch` |
 | `--audio-rate`, `--audio-bits`, `--stereo` | 22050, 16, mono | the rate is moved to the nearest one the audio DMA can play exactly (22050 becomes 22018 Hz) |
 | `--no-audio` | | |
 | `--sid FILE.sid [--sid-song N]` | | play a PSID tune (50/60 Hz) during the video; with or without PCM sound |
 | `--sd-rate` | 0.66 | MB/s the stream must fit; rate control keeps it under that. An R6 delivers 0.69–0.77 MB/s during playback with the current core |
 | `--preroll` | 3 | the most seconds the player may buffer before the first frame |
-| `--stabilise`, `--pixel-stabilise` | 6, 2 | how much colour error is accepted to keep a tile or pixel unchanged from the previous frame. 0 = plain quantisation |
-| `--stabilise-max` | 3 | a tile is kept only if no pixel in it is more than this many times `--stabilise` off (stops small moving details from leaving trails) |
+| `--stabilise`, `--pixel-stabilise` | 4, 2 | how much colour error is accepted to keep a tile or pixel unchanged from the previous frame. 0 = plain quantisation. Rate control raises it where the card cannot keep up |
+| `--stabilise-max` | 2 | a tile is kept only if no pixel in it is more than this many times `--stabilise` off (stops small moving details from leaving trails) |
 | `--dither` | 8 | ordered dither strength, 0 = none |
 | `--palette` | scene | one 256-colour palette per scene, or `global` |
 | `--checksums` | off | per-frame checksums, for the verifying player |

@@ -303,6 +303,14 @@ card's `JUGGLE65` folder).
   read is in flight rather than 2, so the model now uses 1.6 (`KW`, `KD`). Encoding with
   it costs no measurable rate (646 KB/s either way), and that encode played with no stall,
   no frame waiting for data and the slowest frame at 16.7 ms of its 20.
+* **At this card speed 25 fps looks better than 50.** The same 62 s clip at 25 fps needs
+  no rate control at 0.66 MB/s (it would play from 0.54), so the stabilisation default
+  could go down from 6 / max 3 to 4 / max 2 (no kept pixel more than 8 colour units off;
+  596 instead of 502 KB/s). It played with no stall and shows far fewer artefacts than
+  the 50 fps version, whose fast rotations ran at 2–4× stabilisation (kept tiles up to
+  72 units off, seen as blocks). On an NTSC machine a 25 fps stream switches the display
+  to 50 Hz while it plays; 30 fps (561 KB/s) is the choice for a display that only takes
+  60 Hz.
 * **NTSC on an R6 has no raster lines 0–7**: the VIC-II counter runs from about 8 to 262.
   A wait for line 0 hangs (the bench build's DMA probe did); the player waits for line
   100 instead.

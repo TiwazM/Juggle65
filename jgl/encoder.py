@@ -29,8 +29,8 @@ class Options:
     palette: str = "scene"          # scene | global
     scene_threshold: float = 0.45
     dither: float = 8.0
-    tile_t: float = 6.0             # temporal stabilisation (RGB units)
-    tile_max: float = 3.0           # ... and no kept pixel worse than this times tile_t
+    tile_t: float = 4.0             # temporal stabilisation (RGB units)
+    tile_max: float = 2.0           # ... and no kept pixel worse than this times tile_t
     pix_t: float = 2.0
     audio: bool = True
     audio_rate: int = 22050

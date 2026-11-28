@@ -101,9 +101,9 @@ def main():
     e.add_argument("--palette", default="scene", choices=["scene", "global"])
     e.add_argument("--scene-threshold", type=float, default=0.45)
     e.add_argument("--dither", type=float, default=8.0, help="ordered dither strength, 0 = off")
-    e.add_argument("--stabilise", type=float, default=6.0, help="tile stabilisation threshold")
+    e.add_argument("--stabilise", type=float, default=4.0, help="tile stabilisation threshold")
     e.add_argument("--pixel-stabilise", type=float, default=2.0)
-    e.add_argument("--stabilise-max", type=float, default=3.0,
+    e.add_argument("--stabilise-max", type=float, default=2.0,
                    help="a tile is kept only if no pixel gets worse than this times --stabilise (0 = no cap)")
     e.add_argument("--no-audio", action="store_true")
     e.add_argument("--audio-rate", type=int, default=22050)
