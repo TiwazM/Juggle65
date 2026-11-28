@@ -67,6 +67,9 @@ enum Cmd {
         /// Ordered dither strength, 0 = off
         #[arg(long, default_value_t = 8.0)]
         dither: f32,
+        /// Denoise the source first (0 = off; 4-8 for film or camera footage)
+        #[arg(long, default_value_t = 0.0)]
+        denoise: f32,
         /// Tile stabilisation threshold
         #[arg(long, default_value_t = 4.0)]
         stabilise: f32,
@@ -179,6 +182,7 @@ fn main() -> Result<()> {
             palette,
             scene_threshold,
             dither,
+            denoise,
             stabilise,
             pixel_stabilise,
             stabilise_max,
@@ -215,6 +219,7 @@ fn main() -> Result<()> {
                 },
                 scene_threshold,
                 dither,
+                denoise,
                 tile_t: stabilise,
                 tile_max: stabilise_max,
                 pix_t: pixel_stabilise,

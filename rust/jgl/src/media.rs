@@ -192,8 +192,22 @@ impl VideoReader {
         par: f64,
         start: Option<f64>,
         duration: Option<f64>,
+        denoise: f32,
     ) -> Result<VideoReader> {
-        let vf = format!("fps={}/{},{},format=rgb24", fps.0, fps.1, scale_filter(info, mode, par));
+        // denoise: FFmpeg's hqdn3d at 320x200 (spatial d, temporal 1.5 d), so film
+        // grain and video noise do not change every pixel in every frame
+        let dn = if denoise > 0.0 {
+            let d = denoise;
+            format!(",hqdn3d={:.2}:{:.2}:{:.2}:{:.2}", d, d * 0.75, d * 1.5, d * 1.125)
+        } else {
+            String::new()
+        };
+        let vf = format!(
+            "fps={}/{},{}{dn},format=rgb24",
+            fps.0,
+            fps.1,
+            scale_filter(info, mode, par)
+        );
         let mut c = command("ffmpeg")?;
         c.args(["-v", "error", "-nostdin"]);
         if let Some(s) = start {

@@ -72,6 +72,8 @@ pub struct Options {
     pub display: Display,
     pub title: String,
     pub lam: f64,
+    /// Denoise the source before quantising (0 = off; 4-8 for film or camera footage).
+    pub denoise: f32,
 }
 
 impl Default for Options {
@@ -102,6 +104,7 @@ impl Default for Options {
             display: Display::Auto,
             title: String::new(),
             lam: 0.012,
+            denoise: 0.0,
         }
     }
 }
@@ -312,7 +315,16 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
     let mut hists: Vec<Vec<f32>> = Vec::new();
     let mut samples: Vec<Vec<[u8; 3]>> = Vec::new();
     {
-        let mut rd = VideoReader::open(input, (fps.num, fps.den), &info, o.scale, o.par, o.start, o.duration)?;
+        let mut rd = VideoReader::open(
+            input,
+            (fps.num, fps.den),
+            &info,
+            o.scale,
+            o.par,
+            o.start,
+            o.duration,
+            o.denoise,
+        )?;
         while let Some(rgb) = rd.next_frame()? {
             hists.push(quantize::coarse_hist(rgb));
             let mut s = Vec::with_capacity(2000);
@@ -539,7 +551,16 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
     model.preroll(Some(planned_preroll));
     let mut fed = 0usize;
 
-    let mut rd = VideoReader::open(input, (fps.num, fps.den), &info, o.scale, o.par, o.start, o.duration)?;
+    let mut rd = VideoReader::open(
+        input,
+        (fps.num, fps.den),
+        &info,
+        o.scale,
+        o.par,
+        o.start,
+        o.duration,
+        o.denoise,
+    )?;
     let mut n = 0usize;
     while n < nframes {
         let Some(rgb) = rd.next_frame()? else { break };

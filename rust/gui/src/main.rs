@@ -6,7 +6,7 @@ use jgl::encoder::{self, Cancelled, Display, Event, Options, PaletteMode, Phase,
 use jgl::format::{H, W};
 use jgl::media::{self, Scale};
 use jgl::player::{build_player, Build};
-use jgl::refdec::Stream;
+use jgl::refdec::{Snapshot, Stream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -68,11 +68,74 @@ struct Job {
     started: Instant,
 }
 
+/// A snapshot of the decoder every this many frames, so seeking decodes at most this many.
+const SNAP_EVERY: u32 = 50;
+
+/// An encoded file loaded for watching: play, pause, step, scrub.
 struct Playback {
     stream: Stream,
+    snaps: Vec<Snapshot>,
+    frames: u32,
+    shown: u32,
     playing: bool,
     next_at: f64,
-    frame: u32,
+    name: String,
+}
+
+impl Playback {
+    fn open(path: &Path) -> anyhow::Result<Playback> {
+        let mut stream = Stream::new(Arc::new(std::fs::read(path)?))?;
+        let mut snaps = Vec::new();
+        loop {
+            if stream.next_index() % SNAP_EVERY == 0 {
+                snaps.push(stream.snapshot());
+            }
+            if stream.advance()?.is_none() {
+                break;
+            }
+        }
+        let frames = stream.next_index();
+        if frames == 0 {
+            anyhow::bail!("{}: no frames", path.display());
+        }
+        stream.restore(&snaps[0]);
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(Playback {
+            stream,
+            snaps,
+            frames,
+            shown: 0,
+            playing: false,
+            next_at: 0.0,
+            name,
+        })
+    }
+
+    /// Decode frame n and return its RGB.
+    fn seek(&mut self, n: u32) -> anyhow::Result<Vec<u8>> {
+        let n = n.min(self.frames - 1);
+        let next = self.stream.next_index();
+        if !(next <= n && n - next < SNAP_EVERY) {
+            let k = ((n / SNAP_EVERY) as usize).min(self.snaps.len() - 1);
+            self.stream.restore(&self.snaps[k]);
+        }
+        while self.stream.next_index() <= n {
+            if self.stream.advance()?.is_none() {
+                break;
+            }
+        }
+        self.shown = n;
+        Ok(self.stream.last_rgb())
+    }
+
+    fn fps(&self) -> f64 {
+        self.stream.frames_per_second().max(1.0)
+    }
+
+    fn time(&self, n: u32) -> String {
+        let t = n as f64 / self.fps();
+        format!("{}:{:04.1}", (t / 60.0) as u32, t % 60.0)
+    }
 }
 
 struct App {
@@ -92,6 +155,7 @@ struct App {
     /// Test switches: JUGGLE65_OPEN=video, JUGGLE65_AUTOENCODE=1,
     /// JUGGLE65_SCREENSHOT=file.png (saved once idle, then the app quits).
     pending_first_frame: bool,
+    pending_watch: Option<PathBuf>,
     test_shot: Option<PathBuf>,
     test_encode: bool,
     frames: u64,
@@ -154,6 +218,7 @@ impl App {
             error: None,
             playback: None,
             pending_first_frame: false,
+            pending_watch: std::env::var_os("JUGGLE65_WATCH").map(PathBuf::from),
             test_shot: std::env::var_os("JUGGLE65_SCREENSHOT").map(PathBuf::from),
             test_encode: std::env::var_os("JUGGLE65_AUTOENCODE").is_some(),
             frames: 0,
@@ -173,6 +238,11 @@ impl App {
 
     fn test_hooks(&mut self, ctx: &egui::Context) {
         self.frames += 1;
+        if self.frames == 5 {
+            if let Some(n) = std::env::var("JUGGLE65_SEEK").ok().and_then(|v| v.parse().ok()) {
+                self.seek_to(ctx, n);
+            }
+        }
         if self.test_encode && self.frames == 3 {
             self.start(ctx);
             self.test_encode = false;
@@ -317,7 +387,7 @@ impl App {
         };
         let at = if info.duration > 2.0 { Some(1.0) } else { None };
         let o = &self.s.opts;
-        let frame = media::VideoReader::open(input, (25, 1), info, o.scale, o.par, at, Some(1.0))
+        let frame = media::VideoReader::open(input, (25, 1), info, o.scale, o.par, at, Some(1.0), o.denoise)
             .and_then(|mut r| Ok(r.next_frame()?.map(|f| f.to_vec())));
         if let Ok(Some(rgb)) = frame {
             self.show_rgb(ctx, &rgb, "source · before quantising".into());
@@ -351,6 +421,9 @@ impl App {
             match d {
                 Some(Ok((rep, written))) => {
                     self.report = Some(rep);
+                    if let Some(p) = written.first().cloned() {
+                        self.load_player(ctx, &p);
+                    }
                     self.written = written;
                 }
                 Some(Err(e)) => self.error = Some(e),
@@ -360,64 +433,129 @@ impl App {
         }
     }
 
-    fn tick_playback(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        let mut frame_rgb = None;
-        if let Some(pb) = &mut self.playback {
-            if !pb.playing {
-                return;
+    fn load_player(&mut self, ctx: &egui::Context, path: &Path) {
+        match Playback::open(path) {
+            Ok(pb) => {
+                self.playback = Some(pb);
+                self.seek_to(ctx, 0);
             }
-            let step = 1.0 / pb.stream.frames_per_second().max(1.0);
-            if pb.next_at == 0.0 {
-                pb.next_at = now;
-            }
-            // catch up without drawing every frame if the window lagged
-            while now >= pb.next_at {
-                match pb.stream.next_frame() {
-                    Ok(Some((n, rgb))) => {
-                        pb.frame = n;
-                        frame_rgb = Some(rgb);
-                    }
-                    Ok(None) => {
-                        pb.stream.rewind();
-                    }
-                    Err(e) => {
-                        self.error = Some(format!("playback: {e:#}"));
-                        pb.playing = false;
-                        break;
-                    }
-                }
-                pb.next_at += step;
-            }
-            let wait = (pb.next_at - now).max(0.0);
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-        }
-        if let (Some(rgb), Some(pb)) = (frame_rgb, &self.playback) {
-            let n = pb.frame;
-            let tot = pb.stream.header.frames;
-            self.show_rgb(
-                ctx,
-                &rgb,
-                format!("playing the result · frame {} of {tot} (no sound)", n + 1),
-            );
+            Err(e) => self.error = Some(format!("{e:#}")),
         }
     }
 
-    fn start_playback(&mut self) {
-        let Some(path) = self.written.first() else { return };
-        match std::fs::read(path)
-            .map_err(anyhow::Error::from)
-            .and_then(|d| Stream::new(Arc::new(d)))
-        {
-            Ok(stream) => {
-                self.playback = Some(Playback {
-                    stream,
-                    playing: true,
-                    next_at: 0.0,
-                    frame: 0,
-                })
+    fn seek_to(&mut self, ctx: &egui::Context, n: u32) {
+        let Some(pb) = &mut self.playback else { return };
+        match pb.seek(n) {
+            Ok(rgb) => {
+                let label = format!(
+                    "{} · frame {} of {} · {} (no sound)",
+                    pb.name,
+                    pb.shown + 1,
+                    pb.frames,
+                    pb.time(pb.shown)
+                );
+                self.show_rgb(ctx, &rgb, label);
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.error = Some(format!("playback: {e:#}"));
+                pb.playing = false;
+            }
+        }
+    }
+
+    fn tick_playback(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let Some(pb) = &mut self.playback else { return };
+        if !pb.playing {
+            return;
+        }
+        let step = 1.0 / pb.fps();
+        if pb.next_at == 0.0 {
+            pb.next_at = now;
+        }
+        let mut target = pb.shown;
+        while now >= pb.next_at {
+            pb.next_at += step;
+            if target + 1 >= pb.frames {
+                pb.playing = false;
+                break;
+            }
+            target += 1;
+        }
+        let wait = (pb.next_at - now).max(0.0);
+        if target != pb.shown {
+            self.seek_to(ctx, target);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    }
+
+    /// Play/pause, step and scrub under the picture; space and the arrow keys too.
+    fn player_controls(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(pb) = &self.playback else { return };
+        let (frames, shown, playing) = (pb.frames, pb.shown, pb.playing);
+        let mut seek: Option<u32> = None;
+        let mut toggle = false;
+        let typing = ctx.egui_wants_keyboard_input();
+        if !typing {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::Space) {
+                    toggle = true;
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    seek = Some((shown + 1).min(frames - 1));
+                }
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    seek = Some(shown.saturating_sub(1));
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized([70.0, 24.0], egui::Button::new(if playing { "Pause" } else { "Play" }))
+                .clicked()
+            {
+                toggle = true;
+            }
+            if ui
+                .add_sized([28.0, 24.0], egui::Button::new("<"))
+                .on_hover_text("previous frame")
+                .clicked()
+            {
+                seek = Some(shown.saturating_sub(1));
+            }
+            if ui
+                .add_sized([28.0, 24.0], egui::Button::new(">"))
+                .on_hover_text("next frame")
+                .clicked()
+            {
+                seek = Some((shown + 1).min(frames - 1));
+            }
+            let mut pos = shown;
+            let w = (ui.available_width() - 150.0).max(80.0);
+            ui.spacing_mut().slider_width = w;
+            let r = ui.add(egui::Slider::new(&mut pos, 0..=frames - 1).show_value(false));
+            if r.changed() {
+                seek = Some(pos);
+            }
+            if let Some(pb) = &self.playback {
+                ui.label(RichText::new(format!("{} / {}", pb.time(shown), pb.time(frames - 1))).monospace());
+            }
+        });
+        if let Some(pb) = &mut self.playback {
+            if toggle {
+                pb.playing = !pb.playing;
+                pb.next_at = 0.0;
+                if pb.playing && pb.shown + 1 >= pb.frames {
+                    seek = Some(0);
+                }
+            }
+            if seek.is_some() && toggle == false && pb.playing {
+                pb.next_at = 0.0;
+            }
+        }
+        if let Some(n) = seek {
+            self.seek_to(&ctx, n);
         }
     }
 
@@ -433,6 +571,11 @@ impl App {
                         .pick_file()
                     {
                         self.set_input(p);
+                    }
+                }
+                if ui.button("Watch a .JGL…").on_hover_text("Play an encoded video in this window").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Juggle65 video", &["jgl", "JGL"]).pick_file() {
+                        self.pending_watch = Some(p);
                     }
                 }
                 match (&self.input, &self.info) {
@@ -497,6 +640,10 @@ impl App {
                     ui.add_enabled(self.s.use_duration, egui::DragValue::new(&mut self.s.duration).speed(0.1).range(0.1..=36000.0).suffix(" s"));
                 });
                 ui.add(egui::Slider::new(&mut o.dither, 0.0..=16.0).text("Dither"));
+                ui.add(egui::Slider::new(&mut o.denoise, 0.0..=12.0).text("Denoise")).on_hover_text(
+                    "Smooths film grain and camera noise before quantising, so fewer pixels change from frame to frame. \
+                     Try 6 for film or camera footage; leave at 0 for clean computer graphics.",
+                );
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut o.palette, PaletteMode::Scene, "Palette per scene");
                     ui.radio_value(&mut o.palette, PaletteMode::Global, "One palette");
@@ -651,14 +798,6 @@ impl App {
                     reveal(p);
                 }
             }
-            let playing = self.playback.as_ref().is_some_and(|p| p.playing);
-            if ui.button(if playing { "Stop" } else { "Play result" }).clicked() {
-                if playing {
-                    self.playback = None;
-                } else {
-                    self.start_playback();
-                }
-            }
         });
         if !self.written.is_empty() {
             ui.label(RichText::new("On the MEGA65: copy the .JGL and .D81 to the SD card, then MOUNT the D81, DLOAD and RUN the player.").small().weak());
@@ -684,7 +823,14 @@ impl eframe::App for App {
             let dropped: Vec<PathBuf> =
                 ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
             if let Some(p) = dropped.into_iter().next() {
-                self.set_input(p);
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jgl")) {
+                    self.load_player(&ctx, &p);
+                } else {
+                    self.set_input(p);
+                }
+            }
+            if let Some(p) = self.pending_watch.take() {
+                self.load_player(&ctx, &p);
             }
         }
 
@@ -767,17 +913,20 @@ impl eframe::App for App {
                 }
                 ui.label(RichText::new(&self.preview_label).small().weak());
             });
+            if self.job.is_none() && self.playback.is_some() {
+                self.player_controls(ui);
+            }
             ui.separator();
             self.results_ui(ui);
             egui::CollapsingHeader::new("Log")
                 .default_open(self.report.is_none())
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(160.0)
+                        .max_height(240.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for l in &self.log {
-                                ui.label(RichText::new(l).monospace().small());
+                                ui.label(RichText::new(l).monospace().size(13.0));
                             }
                         });
                 });

@@ -21,12 +21,21 @@ from the SD card as `.JGL` files. The codec reproduces the indexed frames exactl
 `rust/` holds a desktop app: open or drop a video, pick the frame rate,
 press Encode. It shows each frame as it will look on the MEGA65 while it
 encodes, says whether the video will play without a stall at the card speed
-you set, can play the result back in the window, and writes the video
+you set, lets you play, pause, step and scrub through the result (or any
+other `.JGL`, opened or dropped on the window; picture only), and writes the video
 (`.JGL`), the player (`.PRG`) and a disk image holding the player (`.D81`).
 The same encoder is also a command-line tool, `juggle65`, with the options of
 `juggle65.py` below and no need for Python (the 62 s test clip: 13 s at
 25 fps, 32 s at 50 fps, against 18 s and 37 s in Python). Both encoders make
 streams of the same size and the same playback timing.
+
+The app and `juggle65` also have a **Denoise** setting (`--denoise`, FFmpeg's
+hqdn3d at 320×200). Film grain and camera noise change nearly every pixel in
+every frame, which the SD card cannot carry at 25 fps, so rate control then
+keeps whole 8×8 tiles from the previous frame and the picture gets blocky.
+On a 1987 music video, denoise 6 cut the data the video needs by 14% and the
+frames that needed heavy stabilisation by 40%. Leave it at 0 for clean
+computer graphics.
 
 Builds for macOS (Apple silicon), Windows and Linux come from GitHub Actions
 (`.github/workflows/app.yml`), each with an LGPL build of FFmpeg inside; a tag

@@ -174,6 +174,23 @@ pub struct Stream {
     pal: Option<Vec<u8>>,
 }
 
+/// The decoder's whole state before some frame, for seeking.
+#[derive(Clone)]
+pub struct Snapshot {
+    pos: usize,
+    frame: u32,
+    cur: usize,
+    bufs: [Vec<u8>; 2],
+    pal: Option<Vec<u8>>,
+}
+
+impl Snapshot {
+    /// The frame decoded next after restoring this.
+    pub fn frame(&self) -> u32 {
+        self.frame
+    }
+}
+
 impl Stream {
     pub fn new(data: std::sync::Arc<Vec<u8>>) -> Result<Stream> {
         let header = Header::unpack(&data[..SECTOR.min(data.len())])?;
@@ -202,8 +219,31 @@ impl Stream {
         self.header.fps_num as f64 / self.header.fps_den.max(1) as f64
     }
 
-    /// The next frame as (number, 320x200 RGB), or None at the end.
-    pub fn next_frame(&mut self) -> Result<Option<(u32, Vec<u8>)>> {
+    /// The frame that is decoded next.
+    pub fn next_index(&self) -> u32 {
+        self.frame
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            pos: self.pos,
+            frame: self.frame,
+            cur: self.cur,
+            bufs: self.bufs.clone(),
+            pal: self.pal.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, s: &Snapshot) {
+        self.pos = s.pos;
+        self.frame = s.frame;
+        self.cur = s.cur;
+        self.bufs = s.bufs.clone();
+        self.pal = s.pal.clone();
+    }
+
+    /// Decode up to the end of the next frame; returns its number, or None at the end.
+    pub fn advance(&mut self) -> Result<Option<u32>> {
         while self.pos + 3 <= self.end {
             let s = self.pos;
             let t = self.data[s];
@@ -226,15 +266,25 @@ impl Stream {
                 CH_PALETTE => self.pal = Some(body.to_vec()),
                 CH_FRAME => {
                     let n = self.frame;
-                    let rgb = frame_rgb(&self.bufs[(n & 1) as usize], self.pal.as_deref());
                     self.frame += 1;
                     self.cur = 0;
-                    return Ok(Some((n, rgb)));
+                    return Ok(Some(n));
                 }
                 CH_END => break,
                 _ => {}
             }
         }
         Ok(None)
+    }
+
+    /// RGB of the frame decoded last (black before the first).
+    pub fn last_rgb(&self) -> Vec<u8> {
+        let n = self.frame.saturating_sub(1);
+        frame_rgb(&self.bufs[(n & 1) as usize], self.pal.as_deref())
+    }
+
+    /// The next frame as (number, 320x200 RGB), or None at the end.
+    pub fn next_frame(&mut self) -> Result<Option<(u32, Vec<u8>)>> {
+        Ok(self.advance()?.map(|n| (n, self.last_rgb())))
     }
 }
