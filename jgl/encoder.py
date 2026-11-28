@@ -198,6 +198,7 @@ def encode(path, out_path, o: Options):
     margin = 2 * CHUNK_MAX
     t_levels = [o.tile_t * m for m in (1, 2, 4, 8, 16, 1e6)] if o.tile_t > 0 else [0]
     rc_hits = 0
+    rc_levels = [0] * len(t_levels)   # frames per stabilisation level used
     # ... and the playback model itself, frame by frame: a frame must leave
     # LEAD_MIN of its period to spare and RING_LOW bytes in the chip ring, so
     # that the pump (attic RAM reads are slow) keeps up through heavy stretches
@@ -260,6 +261,7 @@ def encode(path, out_path, o: Options):
                 break
         if ti:
             rc_hits += 1
+        rc_levels[ti] += 1
         level -= size
         if abody:
             put(CH_AUDIO, abody, n, 200 + len(abody) * 2)
@@ -335,7 +337,7 @@ def encode(path, out_path, o: Options):
         "ratio": raw / max(1, vid), "avg_rate": len(stream) / secs,
         "peak_frame": max(stats_bytes), "avg_frame": float(np.mean(stats_bytes)),
         "max_decode_cycles": max(stats_cycles), "avg_decode_cycles": float(np.mean(stats_cycles)),
-        "ops": op_tot, "rate_control_frames": rc_hits,
+        "ops": op_tot, "rate_control_frames": rc_hits, "rate_control_levels": rc_levels,
         "sim_rate": o.sd_rate, "sim_stalls": len(r.stalls), "sim_stall_s": r.stall_s,
         "min_sd_rate": mr, "preroll_s": r.preroll_s, "max_decode_frac": r.max_decode_frac,
         "scenes": len(palettes), "encode_s": time.time() - t_start,
