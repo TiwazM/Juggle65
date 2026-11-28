@@ -93,7 +93,7 @@ jobs:
           key: ffmpeg-macos-${{ matrix.arch }}-${{ env.FFMPEG_MACOS_VERSION }}-${{ hashFiles('tools/build_ffmpeg_macos.sh') }}
       - name: FFmpeg (macOS, from source)
         if: matrix.name == 'macos' && steps.ffcache.outputs.cache-hit != 'true'
-        run: tools/build_ffmpeg_macos.sh "$FFMPEG_MACOS_VERSION" "$PWD/ffmpeg-dist"
+        run: bash tools/build_ffmpeg_macos.sh "$FFMPEG_MACOS_VERSION" "$PWD/ffmpeg-dist"
 
       - name: Package
         run: python3 tools/package_app.py --os ${{ matrix.name }} --arch ${{ matrix.arch }} --bin rust/target/release --ffmpeg ffmpeg-dist --out dist
