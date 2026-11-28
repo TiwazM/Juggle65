@@ -1,21 +1,22 @@
 name: app
 
 # Builds the Rust encoder app and command-line tool for macOS, Windows and
-# Linux, each packaged with an LGPL build of FFmpeg.  Pushing a tag v* also
-# publishes them as a GitHub release.
+# Linux, each packaged with a small static LGPL build of FFmpeg
+# (tools/build_ffmpeg.sh).  Pushing a tag v* also publishes them as a
+# GitHub release.
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths: ["rust/**", "player/**", "tools/package_app.py", "tools/build_ffmpeg_macos.sh", "tools/export_players.py", ".github/workflows/app.yml"]
+    paths: ["rust/**", "player/**", "tools/package_app.py", "tools/build_ffmpeg.sh", "tools/export_players.py", ".github/workflows/app.yml"]
   pull_request:
-    paths: ["rust/**", "player/**", ".github/workflows/app.yml"]
+    paths: ["rust/**", "player/**", "tools/build_ffmpeg.sh", ".github/workflows/app.yml"]
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
-  FFMPEG_MACOS_VERSION: "8.0"
+  FFMPEG_VERSION: "8.0"
 
 jobs:
   players:
@@ -27,7 +28,42 @@ jobs:
       - run: python3 tools/export_players.py
       - run: git diff --exit-code rust/jgl/players || (echo "::error::run tools/export_players.py and commit rust/jgl/players" && exit 1)
 
+  ffmpeg:
+    name: FFmpeg (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macos }
+          - { os: ubuntu-22.04, name: linux }      # oldest glibc we build on, so the binary runs widely
+          - { os: ubuntu-24.04, name: windows }    # cross-built with mingw-w64
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-dist
+          key: ffmpeg-${{ matrix.name }}-${{ env.FFMPEG_VERSION }}-${{ hashFiles('tools/build_ffmpeg.sh') }}
+      - name: Tools
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.name != 'macos'
+        run: sudo apt-get update && sudo apt-get install -y nasm ${{ matrix.name == 'windows' && 'mingw-w64 libz-mingw-w64-dev' || 'zlib1g-dev' }}
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash tools/build_ffmpeg.sh ${{ matrix.name }} "$FFMPEG_VERSION" "$PWD/ffmpeg-dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.name }}
+          path: |
+            ffmpeg-dist/bin/ffmpeg*
+            ffmpeg-dist/bin/ffprobe*
+            ffmpeg-dist/FFMPEG-*.txt
+          retention-days: 3
+
   build:
+    needs: ffmpeg
     strategy:
       fail-fast: false
       matrix:
@@ -64,39 +100,16 @@ jobs:
         working-directory: rust
         run: cargo build --release -p juggle65 -p juggle65-app
 
-      # FFmpeg: LGPL builds from BtbN for Windows and Linux; on macOS a small
-      # static build from source, cached per version.
-      - name: FFmpeg (Windows)
-        if: matrix.name == 'windows'
-        run: |
-          curl -fsSL -o ff.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip
-          unzip -q ff.zip
-          mkdir ffmpeg-dist
-          cp ffmpeg-master-latest-win64-lgpl/bin/ffmpeg.exe ffmpeg-master-latest-win64-lgpl/bin/ffprobe.exe ffmpeg-dist/
-          cp ffmpeg-master-latest-win64-lgpl/LICENSE.txt ffmpeg-dist/FFMPEG-LICENSE.txt
-          echo "FFmpeg LGPL build from https://github.com/BtbN/FFmpeg-Builds (source: https://github.com/FFmpeg/FFmpeg)" > ffmpeg-dist/FFMPEG-SOURCE.txt
-      - name: FFmpeg (Linux)
-        if: matrix.name == 'linux'
-        run: |
-          curl -fsSL -o ff.tar.xz https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz
-          tar xf ff.tar.xz
-          mkdir ffmpeg-dist
-          cp ffmpeg-master-latest-linux64-lgpl/bin/ffmpeg ffmpeg-master-latest-linux64-lgpl/bin/ffprobe ffmpeg-dist/
-          cp ffmpeg-master-latest-linux64-lgpl/LICENSE.txt ffmpeg-dist/FFMPEG-LICENSE.txt
-          echo "FFmpeg LGPL build from https://github.com/BtbN/FFmpeg-Builds (source: https://github.com/FFmpeg/FFmpeg)" > ffmpeg-dist/FFMPEG-SOURCE.txt
-      - name: FFmpeg cache (macOS)
-        if: matrix.name == 'macos'
-        id: ffcache
-        uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
+          name: ffmpeg-${{ matrix.name }}
           path: ffmpeg-dist
-          key: ffmpeg-macos-${{ matrix.arch }}-${{ env.FFMPEG_MACOS_VERSION }}-${{ hashFiles('tools/build_ffmpeg_macos.sh') }}
-      - name: FFmpeg (macOS, from source)
-        if: matrix.name == 'macos' && steps.ffcache.outputs.cache-hit != 'true'
-        run: bash tools/build_ffmpeg_macos.sh "$FFMPEG_MACOS_VERSION" "$PWD/ffmpeg-dist"
 
       - name: Package
-        run: python3 tools/package_app.py --os ${{ matrix.name }} --arch ${{ matrix.arch }} --bin rust/target/release --ffmpeg ffmpeg-dist --out dist
+        run: |
+          chmod +x ffmpeg-dist/bin/* || true
+          python3 tools/package_app.py --os ${{ matrix.name }} --arch ${{ matrix.arch }} --bin rust/target/release --ffmpeg ffmpeg-dist --out dist
+          ls -la dist
 
       - name: Smoke test (encode a generated clip with the packaged tool)
         run: |
@@ -126,6 +139,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: Juggle65-*
           path: dist
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
