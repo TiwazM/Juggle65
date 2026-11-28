@@ -832,6 +832,21 @@ impl App {
                 ui.add(egui::Slider::new(&mut o.preroll_s, 0.0..=8.0).text("Max buffering s"))
                     .on_hover_text("The longest the player may load before the first frame.");
                 ui.checkbox(&mut o.rate_control, "Rate control").on_hover_text("Stabilise harder where the card cannot keep up.");
+                egui::ComboBox::from_label("Smallest kept block")
+                    .selected_text(match o.stab_block {
+                        8 => "8×8",
+                        4 => "8×4",
+                        _ => "8×2",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut o.stab_block, 2, "8×2 (least blocky)");
+                        ui.selectable_value(&mut o.stab_block, 4, "8×4");
+                        ui.selectable_value(&mut o.stab_block, 8, "8×8 (0.1.3 and before)");
+                    })
+                    .response
+                    .on_hover_text("Where a whole 8×8 tile cannot be kept from the previous frame, its 8×4 halves or 8×2 strips may be. Smaller pieces mean fewer visible blocks when the card cannot keep up.");
+                ui.add(egui::Slider::new(&mut o.focus, 0.0..=2.0).text("Background first"))
+                    .on_hover_text("When the card cannot keep up, keep still, flat parts of the picture from the previous frame more readily than moving, detailed, central ones. 0 = treat all alike.");
             });
 
             egui::CollapsingHeader::new(RichText::new("Sound").strong()).default_open(true).show(ui, |ui| {

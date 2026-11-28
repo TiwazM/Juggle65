@@ -250,6 +250,8 @@ impl Quantizer {
         tile_t: f32,
         pix_t: f32,
         tile_max: Option<f32>,
+        block: usize,
+        weights: Option<&[f32]>,
     ) -> Vec<u8> {
         let Some(prev) = prev else { return new.to_vec() };
         if tile_t <= 0.0 && pix_t <= 0.0 {
@@ -266,22 +268,42 @@ impl Quantizer {
             }
         }
         if tile_t > 0.0 {
+            // keep a whole 8x8 tile if it can; if not, its 8x4 halves (block <= 4) and
+            // then their 8x2 strips (block 2) on their own: each is one run of bytes
+            let t2 = tile_t * tile_t;
+            let cap = tile_max.map(|m| m * m);
+            let try_keep = |y0: usize, rows: usize, x0: usize, out: &mut Vec<u8>| -> bool {
+                let mut sum = 0f32;
+                let mut mx = f32::NEG_INFINITY;
+                for y in y0..y0 + rows {
+                    for x in x0..x0 + 8 {
+                        let e = e_old[y * W + x] - e_new[y * W + x];
+                        sum += e;
+                        mx = mx.max(e);
+                    }
+                }
+                let w = weights.map_or(1.0, |w| w[(y0 / 8) * (W / 8) + x0 / 8]);
+                let keep = sum / (rows * 8) as f32 <= t2 * w && cap.map_or(true, |c| mx <= c * w);
+                if keep {
+                    for y in y0..y0 + rows {
+                        let r = y * W + x0;
+                        out[r..r + 8].copy_from_slice(&prev[r..r + 8]);
+                    }
+                }
+                keep
+            };
             for ty in 0..H / 8 {
                 for tx in 0..W / 8 {
-                    let mut sum = 0f32;
-                    let mut mx = f32::NEG_INFINITY;
-                    for y in ty * 8..ty * 8 + 8 {
-                        for x in tx * 8..tx * 8 + 8 {
-                            let e = e_old[y * W + x] - e_new[y * W + x];
-                            sum += e;
-                            mx = mx.max(e);
-                        }
+                    let (y0, x0) = (ty * 8, tx * 8);
+                    if try_keep(y0, 8, x0, &mut out) || block > 4 {
+                        continue;
                     }
-                    let keep = sum / 64.0 <= tile_t * tile_t && tile_max.map_or(true, |m| mx <= m * m);
-                    if keep {
-                        for y in ty * 8..ty * 8 + 8 {
-                            let r = y * W + tx * 8;
-                            out[r..r + 8].copy_from_slice(&prev[r..r + 8]);
+                    for h in [0, 4] {
+                        if try_keep(y0 + h, 4, x0, &mut out) || block > 2 {
+                            continue;
+                        }
+                        for q in [0, 2] {
+                            try_keep(y0 + h + q, 2, x0, &mut out);
                         }
                     }
                 }
@@ -289,6 +311,62 @@ impl Quantizer {
         }
         out
     }
+}
+
+/// Per-tile weights for the stabilisation thresholds (40 x 25, geometric mean 1):
+/// tiles that move, have contrast or sit near the centre get a lower threshold
+/// (they update), flat still background a higher one (it is kept first).
+/// focus: 0 = all 1; 1 = moderate; 2 = strong.
+pub fn focus_weights(rgb: &[u8], prev: Option<&[u8]>, focus: f32) -> Vec<f32> {
+    let (tw, th) = (W / 8, H / 8);
+    let n = tw * th;
+    if focus <= 0.0 {
+        return vec![1.0; n];
+    }
+    let y = |p: &[u8], i: usize| 0.299 * p[3 * i] as f32 + 0.587 * p[3 * i + 1] as f32 + 0.114 * p[3 * i + 2] as f32;
+    let mut mot = vec![0f32; n];
+    let mut con = vec![0f32; n];
+    for ty in 0..th {
+        for tx in 0..tw {
+            let (mut m, mut c) = (0f32, 0f32);
+            for yy in ty * 8..ty * 8 + 8 {
+                for xx in tx * 8..tx * 8 + 8 {
+                    let i = yy * W + xx;
+                    let v = y(rgb, i);
+                    if let Some(p) = prev {
+                        m += (v - y(p, i)).abs();
+                    }
+                    if xx + 1 < W {
+                        c += (y(rgb, i + 1) - v).abs();
+                    }
+                    if yy + 1 < H {
+                        c += (y(rgb, i + W) - v).abs();
+                    }
+                }
+            }
+            mot[ty * tw + tx] = m / 64.0;
+            con[ty * tw + tx] = c / 64.0;
+        }
+    }
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32 + 1e-3;
+    let (mm, mc) = (mean(&mot), mean(&con));
+    let mut w: Vec<f32> = (0..n)
+        .map(|k| {
+            let (tx, ty) = ((k % tw) as f32 + 0.5, (k / tw) as f32 + 0.5);
+            let dx = (tx - tw as f32 / 2.0) / (tw as f32 / 2.0);
+            let dy = (ty - th as f32 / 2.0) / (th as f32 / 2.0);
+            let centre = 1.0 - (dx * dx + dy * dy).sqrt().min(1.0);
+            let imp = (0.6 * mot[k] / mm + 0.4 * con[k] / mc) * (0.75 + 0.5 * centre) + 0.05;
+            imp.powf(-focus).clamp(0.25, 4.0)
+        })
+        .collect();
+    // the more important half keeps the normal threshold; only the rest is
+    // stabilised more readily (up to 4x)
+    let mut sorted = w.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = sorted[n / 2];
+    w.iter_mut().for_each(|v| *v = (*v / median).clamp(1.0, 4.0));
+    w
 }
 
 /// Indices of frames starting a new scene, from coarse colour histograms.

@@ -72,6 +72,12 @@ pub struct Options {
     pub display: Display,
     pub title: String,
     pub lam: f64,
+    /// When the card cannot keep up, stabilise still, flat background before moving,
+    /// detailed, central parts (0 = treat all alike; 1, the default, loosens the
+    /// thresholds of the less important half of the tiles up to 4x).
+    pub focus: f32,
+    /// Smallest stabilisation region: 8 (whole 8x8 tiles), 4 (also 8x4 halves) or 2 (also 8x2).
+    pub stab_block: u8,
     /// Denoise the source before quantising (0 = off; 3 by default, 6 for film or camera footage).
     pub denoise: f32,
 }
@@ -105,6 +111,8 @@ impl Default for Options {
             title: String::new(),
             lam: 0.012,
             denoise: 3.0,
+            stab_block: 2,
+            focus: 1.0,
         }
     }
 }
@@ -535,6 +543,7 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
 
     let mut bufs = [vec![0u8; FB_SIZE], vec![0u8; FB_SIZE]];
     let mut prev_idx: Option<Vec<u8>> = None;
+    let mut prev_src: Option<Vec<u8>> = None;
     let mut q: Option<Quantizer> = None;
     let mut q_scene = usize::MAX;
     let mut hashes: Vec<u64> = Vec::with_capacity(nframes);
@@ -584,6 +593,7 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
         }
         let qz = q.as_ref().unwrap();
         let fresh = qz.map(&rgb);
+        let weights = quantize::focus_weights(&rgb, prev_src.as_deref(), o.focus);
         level = (BUFFER_SIZE as f64).min(level + per_frame_in);
         let (bi, fi) = (n & 1, (n + 1) & 1);
         let abody = audio_body(fsample(n + lead), fsample(n + lead + 1));
@@ -598,7 +608,16 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
             let tt = t_levels[ti];
             let pix = if ti == 0 { o.pix_t } else { o.pix_t * (ti + 1) as f32 };
             let tmax = if o.tile_max > 0.0 { Some(tt * o.tile_max) } else { None };
-            let idx = qz.stabilise(&rgb, &fresh, prev_idx.as_deref(), tt, pix, tmax);
+            let idx = qz.stabilise(
+                &rgb,
+                &fresh,
+                prev_idx.as_deref(),
+                tt,
+                pix,
+                tmax,
+                o.stab_block as usize,
+                Some(&weights),
+            );
             let t = to_linear(&idx);
             let enc = |lam: f64| {
                 codec::encode_frame(
@@ -719,6 +738,7 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
             emit!(Event::Preview { frame: n, rgb: &prgb });
         }
         prev_idx = Some(idx);
+        prev_src = Some(rgb.clone());
         n += 1;
         if n % 5 == 0 || n == nframes {
             emit!(Event::Progress {

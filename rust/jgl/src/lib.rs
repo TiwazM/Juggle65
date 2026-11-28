@@ -12,6 +12,7 @@ pub mod format;
 pub mod media;
 pub mod player;
 pub mod psid;
+pub mod quality;
 pub mod quantize;
 pub mod refdec;
 pub mod sim;

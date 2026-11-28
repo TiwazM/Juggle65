@@ -47,6 +47,14 @@ The app's presets follow this: **Classic** (16.67 / 15 fps), **Balanced**
 number of vblanks. `juggle65 wav FILE.JGL -o FILE.wav` writes a stream's
 sound as the MEGA65 plays it.
 
+When the card cannot keep up, rate control keeps parts of the picture from
+the previous frame. Since 0.1.4 those parts can be as small as 8×2 pixels
+(`--stab-block`; 8×8 before), and still, flat background goes first
+(`--focus`, 1 by default). On 20 s of the music video at 25 fps that raised
+the PSNR from 30.1 to 31.8 dB at the same data rate and removed most of the
+blocks over faces; `juggle65 quality SOURCE FILE.JGL` measures it (PSNR and
+how much the error jumps at 8-pixel tile borders).
+
 The app and `juggle65` also smooth the picture before quantising
 (**Denoise**, `--denoise`, 3 by default; 0 turns it off). Film grain and
 camera noise change nearly every pixel in every frame, which the SD card

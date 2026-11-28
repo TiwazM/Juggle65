@@ -67,6 +67,12 @@ enum Cmd {
         /// Ordered dither strength, 0 = off
         #[arg(long, default_value_t = 8.0)]
         dither: f32,
+        /// Stabilise still, flat background before moving, detailed, central parts (0 = off)
+        #[arg(long, default_value_t = 1.0)]
+        focus: f32,
+        /// Smallest stabilisation region: 8 (8x8 tiles), 4 (also 8x4) or 2 (also 8x2)
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(2..=8))]
+        stab_block: u8,
         /// Denoise the source first (0 = off; 6 suits film or camera footage)
         #[arg(long, default_value_t = 3.0)]
         denoise: f32,
@@ -117,6 +123,17 @@ enum Cmd {
         d81: bool,
         #[arg(short, long)]
         quiet: bool,
+    },
+    /// Compare a stream with its source: colour error (PSNR) and blockiness
+    Quality {
+        source: PathBuf,
+        file: PathBuf,
+        #[arg(long)]
+        start: Option<f64>,
+        #[arg(long)]
+        duration: Option<f64>,
+        #[arg(long, value_enum, default_value = "fit")]
+        scale: ScaleArg,
     },
     /// Show a stream's header and what it is made of
     Info { file: PathBuf },
@@ -189,6 +206,8 @@ fn main() -> Result<()> {
             scene_threshold,
             dither,
             denoise,
+            stab_block,
+            focus,
             stabilise,
             pixel_stabilise,
             stabilise_max,
@@ -226,6 +245,8 @@ fn main() -> Result<()> {
                 scene_threshold,
                 dither,
                 denoise,
+                stab_block,
+                focus,
                 tile_t: stabilise,
                 tile_max: stabilise_max,
                 pix_t: pixel_stabilise,
@@ -281,6 +302,44 @@ fn main() -> Result<()> {
                     eprintln!("disk image: {}", d81_path.display());
                 }
             }
+        }
+        Cmd::Quality {
+            source,
+            file,
+            start,
+            duration,
+            scale,
+        } => {
+            let data = std::sync::Arc::new(std::fs::read(&file)?);
+            let mut st = jgl::refdec::Stream::new(data)?;
+            let fps = (st.header.fps_num as u64, st.header.fps_den.max(1) as u64);
+            let info = jgl::media::probe(&source)?;
+            let scale = match scale {
+                ScaleArg::Fit => Scale::Fit,
+                ScaleArg::Fill => Scale::Fill,
+                ScaleArg::Stretch => Scale::Stretch,
+            };
+            let mut rd = jgl::media::VideoReader::open(&source, fps, &info, scale, 1.0, start, duration, 0.0)?;
+            let mut q = Vec::new();
+            while let (Some(src), Some((_, dec))) = (rd.next_frame()?, st.next_frame()?) {
+                q.push(jgl::quality::compare(&dec, src));
+            }
+            if q.is_empty() {
+                bail!("no frames to compare");
+            }
+            let mse = q.iter().map(|f| f.mse).sum::<f64>() / q.len() as f64;
+            let msec = q.iter().map(|f| f.mse_centre).sum::<f64>() / q.len() as f64;
+            let mut b: Vec<f64> = q.iter().map(|f| f.block).collect();
+            b.sort_by(|x, y| x.total_cmp(y));
+            let mean_b = b.iter().sum::<f64>() / b.len() as f64;
+            println!(
+                "{} frames: PSNR {:.2} dB (centre {:.2}), blockiness mean {:.3}, worst 5% {:.3}",
+                q.len(),
+                jgl::quality::psnr(mse),
+                jgl::quality::psnr(msec),
+                mean_b,
+                b[(b.len() * 95 / 100).min(b.len() - 1)]
+            );
         }
         Cmd::Info { file } => {
             let data = std::fs::read(&file)?;
