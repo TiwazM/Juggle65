@@ -1,0 +1,786 @@
+//! Juggle65 app: encode videos for the MEGA65 with a window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, Vec2};
+use jgl::encoder::{self, Cancelled, Display, Event, Options, PaletteMode, Phase, Report};
+use jgl::format::{H, W};
+use jgl::media::{self, Scale};
+use jgl::player::{build_player, Build};
+use jgl::refdec::Stream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Instant;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Juggle65")
+            .with_inner_size([1060.0, 720.0])
+            .with_min_inner_size([820.0, 560.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("Juggle65", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// What is remembered between runs.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    opts: Options,
+    out_dir: Option<PathBuf>,
+    make_player: bool,
+    make_d81: bool,
+    use_start: bool,
+    start: f64,
+    use_duration: bool,
+    duration: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            opts: Options::default(),
+            out_dir: None,
+            make_player: true,
+            make_d81: true,
+            use_start: false,
+            start: 0.0,
+            use_duration: false,
+            duration: 10.0,
+        }
+    }
+}
+
+enum Msg {
+    Log(String),
+    Progress(Phase, usize, usize),
+    Preview(usize, Vec<u8>),
+    Done(Result<(Report, Vec<PathBuf>), String>),
+    Cancelled,
+}
+
+struct Job {
+    rx: Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+}
+
+struct Playback {
+    stream: Stream,
+    playing: bool,
+    next_at: f64,
+    frame: u32,
+}
+
+struct App {
+    s: Settings,
+    input: Option<PathBuf>,
+    info: Option<Result<media::Info, String>>,
+    out_name: String,
+    job: Option<Job>,
+    log: Vec<String>,
+    progress: Option<(Phase, usize, usize)>,
+    preview: Option<TextureHandle>,
+    preview_label: String,
+    report: Option<Report>,
+    written: Vec<PathBuf>,
+    error: Option<String>,
+    playback: Option<Playback>,
+    /// Test switches: JUGGLE65_OPEN=video, JUGGLE65_AUTOENCODE=1,
+    /// JUGGLE65_SCREENSHOT=file.png (saved once idle, then the app quits).
+    pending_first_frame: bool,
+    test_shot: Option<PathBuf>,
+    test_encode: bool,
+    frames: u64,
+}
+
+const FPS_CHOICES: [(&str, &str); 4] = [
+    ("25", "25 fps · PAL (recommended)"),
+    ("30", "30 fps · NTSC (29.97)"),
+    ("50", "50 fps · PAL"),
+    ("60", "60 fps · NTSC (59.94)"),
+];
+const AUDIO_RATES: [u32; 5] = [11025, 16000, 22050, 32000, 44100];
+
+fn short_name(input: &Path) -> String {
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut s: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_uppercase();
+    if s.is_empty() {
+        s = "VIDEO".into();
+    }
+    format!("{s}.JGL")
+}
+
+fn reveal(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg("/select,").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(Path::new(".")))
+        .spawn();
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let s = cc
+            .storage
+            .and_then(|st| eframe::get_value(st, eframe::APP_KEY))
+            .unwrap_or_default();
+        App {
+            s,
+            input: None,
+            info: None,
+            out_name: String::new(),
+            job: None,
+            log: Vec::new(),
+            progress: None,
+            preview: None,
+            preview_label: String::new(),
+            report: None,
+            written: Vec::new(),
+            error: None,
+            playback: None,
+            pending_first_frame: false,
+            test_shot: std::env::var_os("JUGGLE65_SCREENSHOT").map(PathBuf::from),
+            test_encode: std::env::var_os("JUGGLE65_AUTOENCODE").is_some(),
+            frames: 0,
+        }
+        .with_test_input()
+    }
+
+    fn with_test_input(mut self) -> Self {
+        if let Some(p) = std::env::var_os("JUGGLE65_OPEN") {
+            self.set_input(PathBuf::from(p));
+        }
+        if let Some(d) = std::env::var_os("JUGGLE65_OUTDIR") {
+            self.s.out_dir = Some(PathBuf::from(d));
+        }
+        self
+    }
+
+    fn test_hooks(&mut self, ctx: &egui::Context) {
+        self.frames += 1;
+        if self.test_encode && self.frames == 3 {
+            self.start(ctx);
+            self.test_encode = false;
+        }
+        let idle = self.job.is_none() && !self.test_encode;
+        if idle && self.frames > 20 {
+            if let Some(path) = self.test_shot.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
+                    move |img| {
+                        let file = std::fs::File::create(&path).expect("screenshot file");
+                        let mut enc =
+                            png::Encoder::new(std::io::BufWriter::new(file), img.size[0] as u32, img.size[1] as u32);
+                        enc.set_color(png::ColorType::Rgba);
+                        enc.set_depth(png::BitDepth::Eight);
+                        let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                        enc.write_header()
+                            .and_then(|mut w| w.write_image_data(&bytes))
+                            .expect("screenshot png");
+                        std::process::exit(0);
+                    },
+                )));
+            }
+        }
+        if self.test_shot.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn set_input(&mut self, path: PathBuf) {
+        self.info = Some(media::probe(&path).map_err(|e| format!("{e:#}")));
+        self.pending_first_frame = true;
+        self.out_name = short_name(&path);
+        if self.s.out_dir.as_ref().map_or(true, |d| !d.is_dir()) {
+            self.s.out_dir = path.parent().map(Path::to_path_buf);
+        }
+        self.input = Some(path);
+        self.report = None;
+        self.error = None;
+        self.playback = None;
+        self.progress = None;
+    }
+
+    fn out_path(&self) -> Option<PathBuf> {
+        let dir = self
+            .s
+            .out_dir
+            .clone()
+            .or_else(|| self.input.as_ref()?.parent().map(Path::to_path_buf))?;
+        let mut name = self.out_name.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        if !name.to_ascii_uppercase().ends_with(".JGL") {
+            name.push_str(".JGL");
+        }
+        Some(dir.join(name))
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        let (Some(input), Some(out)) = (self.input.clone(), self.out_path()) else {
+            return;
+        };
+        let mut o = self.s.opts.clone();
+        o.start = self.s.use_start.then_some(self.s.start);
+        o.duration = self.s.use_duration.then_some(self.s.duration);
+        let (make_player, make_d81) = (self.s.make_player, self.s.make_d81);
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        let ctx = ctx.clone();
+        self.log.clear();
+        self.report = None;
+        self.error = None;
+        self.playback = None;
+        self.progress = None;
+        std::thread::spawn(move || {
+            let res = encoder::encode(&input, &out, &o, &mut |e| {
+                if cancel2.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let m = match e {
+                    Event::Log(s) => Msg::Log(s),
+                    Event::Progress { phase, done, total } => Msg::Progress(phase, done, total),
+                    Event::Preview { frame, rgb } => Msg::Preview(frame, rgb.to_vec()),
+                };
+                let _ = tx.send(m);
+                ctx.request_repaint();
+                true
+            });
+            let msg = match res {
+                Ok(rep) => {
+                    let extras = (|| -> anyhow::Result<Vec<PathBuf>> {
+                        let mut written = vec![out.clone()];
+                        if make_player || make_d81 {
+                            let name = out.file_name().unwrap().to_string_lossy().to_uppercase();
+                            let prg = build_player(&name, Build::Plain)?;
+                            if make_player {
+                                let p = out.with_extension("PRG");
+                                std::fs::write(&p, &prg)?;
+                                written.push(p);
+                            }
+                            if make_d81 {
+                                let stem = out.file_stem().unwrap().to_string_lossy().to_uppercase();
+                                let p = out.with_extension("D81");
+                                std::fs::write(&p, jgl::d81::make_d81(&[(stem.clone(), prg)], &stem)?)?;
+                                written.push(p);
+                            }
+                        }
+                        Ok(written)
+                    })();
+                    match extras {
+                        Ok(w) => Msg::Done(Ok((rep, w))),
+                        Err(e) => Msg::Done(Err(format!("{e:#}"))),
+                    }
+                }
+                Err(e) if e.is::<Cancelled>() => Msg::Cancelled,
+                Err(e) => Msg::Done(Err(format!("{e:#}"))),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+        self.job = Some(Job {
+            rx,
+            cancel,
+            started: Instant::now(),
+        });
+    }
+
+    fn show_rgb(&mut self, ctx: &egui::Context, rgb: &[u8], label: String) {
+        let img = egui::ColorImage::from_rgb([W, H], rgb);
+        match &mut self.preview {
+            Some(t) => t.set(img, TextureOptions::NEAREST),
+            None => self.preview = Some(ctx.load_texture("preview", img, TextureOptions::NEAREST)),
+        }
+        self.preview_label = label;
+    }
+
+    /// The source's first frame (a second in, if it is that long), fitted as it will be.
+    fn show_first_frame(&mut self, ctx: &egui::Context) {
+        let (Some(input), Some(Ok(info))) = (&self.input, &self.info) else {
+            return;
+        };
+        let at = if info.duration > 2.0 { Some(1.0) } else { None };
+        let o = &self.s.opts;
+        let frame = media::VideoReader::open(input, (25, 1), info, o.scale, o.par, at, Some(1.0))
+            .and_then(|mut r| Ok(r.next_frame()?.map(|f| f.to_vec())));
+        if let Ok(Some(rgb)) = frame {
+            self.show_rgb(ctx, &rgb, "source · before quantising".into());
+        }
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else { return };
+        let mut done = None;
+        let mut last_preview = None;
+        while let Ok(m) = job.rx.try_recv() {
+            match m {
+                Msg::Log(s) => self.log.push(s),
+                Msg::Progress(p, d, t) => self.progress = Some((p, d, t)),
+                Msg::Preview(f, rgb) => last_preview = Some((f, rgb)),
+                Msg::Done(r) => done = Some(Some(r)),
+                Msg::Cancelled => done = Some(None),
+            }
+        }
+        if let Some((f, rgb)) = last_preview {
+            let phase = self.progress.map(|p| p.0).unwrap_or(Phase::Analyse);
+            let what = if phase == Phase::Analyse {
+                "source"
+            } else {
+                "as it will look"
+            };
+            self.show_rgb(ctx, &rgb, format!("frame {} · {what}", f + 1));
+        }
+        if let Some(d) = done {
+            self.job = None;
+            match d {
+                Some(Ok((rep, written))) => {
+                    self.report = Some(rep);
+                    self.written = written;
+                }
+                Some(Err(e)) => self.error = Some(e),
+                None => self.log.push("cancelled".into()),
+            }
+            self.progress = None;
+        }
+    }
+
+    fn tick_playback(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let mut frame_rgb = None;
+        if let Some(pb) = &mut self.playback {
+            if !pb.playing {
+                return;
+            }
+            let step = 1.0 / pb.stream.frames_per_second().max(1.0);
+            if pb.next_at == 0.0 {
+                pb.next_at = now;
+            }
+            // catch up without drawing every frame if the window lagged
+            while now >= pb.next_at {
+                match pb.stream.next_frame() {
+                    Ok(Some((n, rgb))) => {
+                        pb.frame = n;
+                        frame_rgb = Some(rgb);
+                    }
+                    Ok(None) => {
+                        pb.stream.rewind();
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("playback: {e:#}"));
+                        pb.playing = false;
+                        break;
+                    }
+                }
+                pb.next_at += step;
+            }
+            let wait = (pb.next_at - now).max(0.0);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        if let (Some(rgb), Some(pb)) = (frame_rgb, &self.playback) {
+            let n = pb.frame;
+            let tot = pb.stream.header.frames;
+            self.show_rgb(
+                ctx,
+                &rgb,
+                format!("playing the result · frame {} of {tot} (no sound)", n + 1),
+            );
+        }
+    }
+
+    fn start_playback(&mut self) {
+        let Some(path) = self.written.first() else { return };
+        match std::fs::read(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|d| Stream::new(Arc::new(d)))
+        {
+            Ok(stream) => {
+                self.playback = Some(Playback {
+                    stream,
+                    playing: true,
+                    next_at: 0.0,
+                    frame: 0,
+                })
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let busy = self.job.is_some();
+        let mut reset = false;
+        ui.add_enabled_ui(!busy, |ui| {
+            egui::CollapsingHeader::new(RichText::new("Video").strong()).default_open(true).show(ui, |ui| {
+                if ui.button("Open video…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Video", &["mp4", "mkv", "mov", "avi", "webm", "m4v", "mpg", "mpeg", "gif", "wmv", "flv", "ts"])
+                        .add_filter("All files", &["*"])
+                        .pick_file()
+                    {
+                        self.set_input(p);
+                    }
+                }
+                match (&self.input, &self.info) {
+                    (Some(p), Some(Ok(info))) => {
+                        ui.label(RichText::new(p.file_name().unwrap_or_default().to_string_lossy()).monospace());
+                        let a = info.audio.as_ref().map_or("no sound".to_string(), |a| format!("{} Hz, {} ch", a.rate, a.channels));
+                        ui.label(format!("{}×{}, {:.1} s, {} fps, {a}", info.video.w, info.video.h, info.duration, info.video.rate));
+                    }
+                    (Some(_), Some(Err(e))) => {
+                        ui.colored_label(Color32::from_rgb(220, 80, 60), e);
+                    }
+                    _ => {
+                        ui.label("…or drop a video file on this window.");
+                    }
+                }
+            });
+
+            egui::CollapsingHeader::new(RichText::new("Output").strong()).default_open(true).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Folder");
+                    let shown = self.s.out_dir.as_ref().map_or("(next to the video)".to_string(), |d| d.display().to_string());
+                    if ui.button("Choose…").on_hover_text(&shown).clicked() {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            self.s.out_dir = Some(d);
+                        }
+                    }
+                });
+                ui.label(RichText::new(self.s.out_dir.as_ref().map_or(String::new(), |d| d.display().to_string())).small().weak());
+                ui.horizontal(|ui| {
+                    ui.label("File name");
+                    ui.add(egui::TextEdit::singleline(&mut self.out_name).desired_width(140.0));
+                });
+                ui.checkbox(&mut self.s.make_player, "Player program (.PRG)");
+                ui.checkbox(&mut self.s.make_d81, "Disk image with the player (.D81)");
+            });
+
+            let o = &mut self.s.opts;
+            egui::CollapsingHeader::new(RichText::new("Picture").strong()).default_open(true).show(ui, |ui| {
+                let cur = FPS_CHOICES.iter().find(|c| c.0 == o.fps).map_or(o.fps.clone(), |c| c.1.to_string());
+                egui::ComboBox::from_label("Frame rate").selected_text(cur).show_ui(ui, |ui| {
+                    for (v, label) in FPS_CHOICES {
+                        ui.selectable_value(&mut o.fps, v.to_string(), label);
+                    }
+                });
+                egui::ComboBox::from_label("Fit to 320×200")
+                    .selected_text(match o.scale {
+                        Scale::Fit => "Letterbox",
+                        Scale::Fill => "Crop",
+                        Scale::Stretch => "Stretch",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut o.scale, Scale::Fit, "Letterbox");
+                        ui.selectable_value(&mut o.scale, Scale::Fill, "Crop");
+                        ui.selectable_value(&mut o.scale, Scale::Stretch, "Stretch");
+                    });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.s.use_start, "Start at");
+                    ui.add_enabled(self.s.use_start, egui::DragValue::new(&mut self.s.start).speed(0.1).range(0.0..=36000.0).suffix(" s"));
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.s.use_duration, "Only");
+                    ui.add_enabled(self.s.use_duration, egui::DragValue::new(&mut self.s.duration).speed(0.1).range(0.1..=36000.0).suffix(" s"));
+                });
+                ui.add(egui::Slider::new(&mut o.dither, 0.0..=16.0).text("Dither"));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut o.palette, PaletteMode::Scene, "Palette per scene");
+                    ui.radio_value(&mut o.palette, PaletteMode::Global, "One palette");
+                });
+            });
+
+            egui::CollapsingHeader::new(RichText::new("Quality and card speed").strong()).default_open(true).show(ui, |ui| {
+                ui.add(egui::Slider::new(&mut o.tile_t, 0.0..=12.0).text("Stabilise")).on_hover_text(
+                    "How much colour error is accepted to keep an 8×8 tile from the previous frame. Lower: better picture, more data. 0 = off.",
+                );
+                ui.add(egui::Slider::new(&mut o.tile_max, 0.0..=6.0).text("Stabilise cap"))
+                    .on_hover_text("A tile is kept only if no pixel in it is more than this many times 'Stabilise' off. Stops trails behind small moving things. 0 = no cap.");
+                ui.add(egui::Slider::new(&mut o.pix_t, 0.0..=6.0).text("Pixel stabilise"));
+                let mut mb = o.sd_rate / 1e6;
+                ui.add(egui::Slider::new(&mut mb, 0.3..=4.0).text("SD card MB/s").fixed_decimals(2))
+                    .on_hover_text("How fast the MEGA65 reads the card. An R6 with the current core delivers 0.69-0.77 MB/s; the stream is made to fit this.");
+                o.sd_rate = mb * 1e6;
+                ui.add(egui::Slider::new(&mut o.preroll_s, 0.0..=8.0).text("Max buffering s"))
+                    .on_hover_text("The longest the player may load before the first frame.");
+                ui.checkbox(&mut o.rate_control, "Rate control").on_hover_text("Stabilise harder where the card cannot keep up.");
+            });
+
+            egui::CollapsingHeader::new(RichText::new("Sound").strong()).default_open(true).show(ui, |ui| {
+                ui.checkbox(&mut o.audio, "Sound from the video");
+                ui.add_enabled_ui(o.audio, |ui| {
+                    egui::ComboBox::from_label("Sample rate").selected_text(format!("{} Hz", o.audio_rate)).show_ui(ui, |ui| {
+                        for r in AUDIO_RATES {
+                            ui.selectable_value(&mut o.audio_rate, r, format!("{r} Hz"));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut o.audio_bits, 16, "16-bit");
+                        ui.radio_value(&mut o.audio_bits, 8, "8-bit");
+                        let mut stereo = o.audio_channels == 2;
+                        ui.checkbox(&mut stereo, "Stereo");
+                        o.audio_channels = if stereo { 2 } else { 1 };
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("SID tune…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("PSID tune", &["sid"]).pick_file() {
+                            o.sid = Some(p);
+                        }
+                    }
+                    if o.sid.is_some() && ui.button("Remove").clicked() {
+                        o.sid = None;
+                        o.sid_song = None;
+                    }
+                });
+                if let Some(p) = &o.sid {
+                    ui.label(RichText::new(p.file_name().unwrap_or_default().to_string_lossy()).monospace());
+                    ui.horizontal(|ui| {
+                        let mut use_song = o.sid_song.is_some();
+                        ui.checkbox(&mut use_song, "Song");
+                        let mut song = o.sid_song.unwrap_or(1);
+                        ui.add_enabled(use_song, egui::DragValue::new(&mut song).range(1..=256));
+                        o.sid_song = use_song.then_some(song);
+                    });
+                }
+            });
+
+            egui::CollapsingHeader::new(RichText::new("Advanced").strong()).default_open(false).show(ui, |ui| {
+                ui.checkbox(&mut o.checksums, "Frame checksums (for the verifying player)");
+                egui::ComboBox::from_label("Display")
+                    .selected_text(match o.display {
+                        Display::Auto => "Auto (PAL for 25/50, NTSC for 30/60)",
+                        Display::Pal => "PAL",
+                        Display::Ntsc => "NTSC",
+                        Display::Any => "Leave as it is",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut o.display, Display::Auto, "Auto");
+                        ui.selectable_value(&mut o.display, Display::Pal, "PAL");
+                        ui.selectable_value(&mut o.display, Display::Ntsc, "NTSC");
+                        ui.selectable_value(&mut o.display, Display::Any, "Leave as it is");
+                    });
+                ui.horizontal(|ui| {
+                    ui.label("Title");
+                    ui.add(egui::TextEdit::singleline(&mut o.title).desired_width(160.0).char_limit(24));
+                });
+                if ui.button("Reset all settings").clicked() {
+                    reset = true;
+                }
+            });
+        });
+        if reset {
+            self.s = Settings::default();
+        }
+    }
+
+    fn results_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = &self.error {
+            ui.colored_label(Color32::from_rgb(220, 80, 60), e);
+        }
+        let Some(r) = &self.report else { return };
+        let good = r.sim_stalls == 0;
+        egui::Grid::new("results")
+            .num_columns(2)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("File");
+                ui.label(format!(
+                    "{:.2} MB, {} frames, {:.1} s",
+                    r.file_bytes as f64 / 1e6,
+                    r.frames,
+                    r.seconds
+                ));
+                ui.end_row();
+                ui.label("Data rate");
+                ui.label(format!(
+                    "{:.0} KB/s (lossless ratio {:.1}:1)",
+                    r.avg_rate / 1e3,
+                    r.ratio
+                ));
+                ui.end_row();
+                ui.label("On the MEGA65");
+                let txt = if good {
+                    format!(
+                        "plays without a stall at {:.2} MB/s after {:.1} s of loading",
+                        r.sim_rate / 1e6,
+                        r.preroll_s
+                    )
+                } else {
+                    format!(
+                        "{} stall(s), {:.0} ms in all, at {:.2} MB/s",
+                        r.sim_stalls,
+                        r.sim_stall_s * 1000.0,
+                        r.sim_rate / 1e6
+                    )
+                };
+                ui.colored_label(
+                    if good {
+                        Color32::from_rgb(60, 170, 90)
+                    } else {
+                        Color32::from_rgb(220, 150, 40)
+                    },
+                    txt,
+                );
+                ui.end_row();
+                if r.rate_control_frames > 0 {
+                    ui.label("Rate control");
+                    ui.label(format!("stabilised harder on {} frames", r.rate_control_frames));
+                    ui.end_row();
+                }
+                ui.label("Encoded in");
+                ui.label(format!("{:.0} s, verified frame by frame", r.encode_s));
+                ui.end_row();
+            });
+        ui.horizontal(|ui| {
+            if let Some(p) = self.written.first() {
+                if ui.button("Show in folder").clicked() {
+                    reveal(p);
+                }
+            }
+            let playing = self.playback.as_ref().is_some_and(|p| p.playing);
+            if ui.button(if playing { "Stop" } else { "Play result" }).clicked() {
+                if playing {
+                    self.playback = None;
+                } else {
+                    self.start_playback();
+                }
+            }
+        });
+        if !self.written.is_empty() {
+            ui.label(RichText::new("On the MEGA65: copy the .JGL and .D81 to the SD card, then MOUNT the D81, DLOAD and RUN the player.").small().weak());
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.s);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.test_hooks(&ctx);
+        if self.pending_first_frame {
+            self.pending_first_frame = false;
+            self.show_first_frame(&ctx);
+        }
+        self.poll_job(&ctx);
+        self.tick_playback(&ctx);
+        if self.job.is_none() {
+            let dropped: Vec<PathBuf> =
+                ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+            if let Some(p) = dropped.into_iter().next() {
+                self.set_input(p);
+            }
+        }
+
+        egui::Panel::left("settings")
+            .resizable(true)
+            .default_size(340.0)
+            .min_size(290.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.heading("Juggle65");
+                ui.label(RichText::new("Lossless full-colour video for the MEGA65").weak());
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.settings_ui(ui));
+            });
+
+        egui::Panel::bottom("actions").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if let Some(job) = &self.job {
+                    if ui.add_sized([120.0, 30.0], egui::Button::new("Cancel")).clicked() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                    let (label, frac) = match self.progress {
+                        Some((p, d, t)) => (format!("{} {d}/{t}", p.label()), d as f32 / t.max(1) as f32),
+                        None => ("Starting…".into(), 0.0),
+                    };
+                    let el = job.started.elapsed().as_secs();
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!("{label} · {}:{:02}", el / 60, el % 60))
+                            .desired_height(30.0),
+                    );
+                } else {
+                    let ready = self.input.is_some() && matches!(self.info, Some(Ok(_))) && self.out_path().is_some();
+                    let b = ui.add_enabled(
+                        ready,
+                        egui::Button::new(RichText::new("Encode").strong()).min_size(Vec2::new(120.0, 30.0)),
+                    );
+                    if b.clicked() {
+                        self.start(&ctx);
+                    }
+                    if let Some(p) = self.out_path() {
+                        ui.label(
+                            RichText::new(format!("Saves {}", p.file_name().unwrap_or_default().to_string_lossy()))
+                                .weak(),
+                        )
+                        .on_hover_text(p.display().to_string());
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let avail = ui.available_size();
+            let scale = ((avail.x - 8.0) / W as f32)
+                .min((avail.y * 0.62) / H as f32)
+                .max(1.0)
+                .floor()
+                .min(4.0);
+            let size = Vec2::new(W as f32 * scale, H as f32 * scale);
+            ui.vertical_centered(|ui| {
+                match &self.preview {
+                    Some(t) => {
+                        ui.image((t.id(), size));
+                    }
+                    None => {
+                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 4.0, Color32::from_gray(24));
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Open or drop a video to start",
+                            egui::FontId::proportional(18.0),
+                            Color32::from_gray(150),
+                        );
+                    }
+                }
+                ui.label(RichText::new(&self.preview_label).small().weak());
+            });
+            ui.separator();
+            self.results_ui(ui);
+            egui::CollapsingHeader::new("Log")
+                .default_open(self.report.is_none())
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for l in &self.log {
+                                ui.label(RichText::new(l).monospace().small());
+                            }
+                        });
+                });
+        });
+    }
+}

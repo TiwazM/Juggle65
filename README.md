@@ -6,6 +6,7 @@ from the SD card as `.JGL` files. The codec reproduces the indexed frames exactl
 
 | | |
 |---|---|
+| `rust/` | the encoder app for macOS, Windows and Linux, and a fast command-line `juggle65` (a Rust port of the Python encoder) |
 | `juggle65.py` | command-line tool: encode, inspect, verify, build the player, make a D81 |
 | `jgl/` | encoder (FFmpeg in, quantiser, frame coder, container, playback model, reference decoder) |
 | `player/juggle65.asm` | the MEGA65 player (ACME 0.97) |
@@ -15,7 +16,31 @@ from the SD card as `.JGL` files. The codec reproduces the indexed frames exactl
 | `tests/` | codec round-trip tests, a test SID tune |
 | `DESIGN.md` | format specification, design decisions, measurements |
 
-Needs Python 3.9+ with numpy, FFmpeg, and ACME (`brew install ffmpeg acme`).
+## The app
+
+`rust/` holds a desktop app: open or drop a video, pick the frame rate,
+press Encode. It shows each frame as it will look on the MEGA65 while it
+encodes, says whether the video will play without a stall at the card speed
+you set, can play the result back in the window, and writes the video
+(`.JGL`), the player (`.PRG`) and a disk image holding the player (`.D81`).
+The same encoder is also a command-line tool, `juggle65`, with the options of
+`juggle65.py` below and no need for Python (the 62 s test clip: 13 s at
+25 fps, 32 s at 50 fps, against 18 s and 37 s in Python). Both encoders make
+streams of the same size and the same playback timing.
+
+Builds for macOS (Apple silicon), Windows and Linux come from GitHub Actions
+(`.github/workflows/app.yml`), each with an LGPL build of FFmpeg inside; a tag
+`v*` publishes them as a release. The macOS app is not notarised: the first
+time, right-click it and choose Open.
+
+To build it yourself: `cd rust && cargo build --release`. It then uses the
+FFmpeg on your PATH (or in `$JUGGLE65_FFMPEG_DIR`). After changing
+`player/juggle65.asm`, run `python3 tools/export_players.py` so the app embeds
+the new player.
+
+## The Python tools
+
+Need Python 3.9+ with numpy, FFmpeg, and ACME (`brew install ffmpeg acme`).
 The Xemu tests also use mtools and the `m65rs` tool from MEGA65 Studio.
 
 ## Encode

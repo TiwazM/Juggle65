@@ -1,0 +1,17 @@
+[package]
+name = "juggle65-app"
+description = "Juggle65 encoder app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "juggle65-app"
+path = "src/main.rs"
+
+[dependencies]
+jgl = { path = "../jgl" }
+anyhow.workspace = true
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+rfd = "0.18"
+serde.workspace = true
+png = "0.18"

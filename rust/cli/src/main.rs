@@ -1,0 +1,351 @@
+//! juggle65: lossless 320x200x256 video for the stock MEGA65.
+
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use jgl::encoder::{self, Display, Event, Options, PaletteMode};
+use jgl::format::*;
+use jgl::media::Scale;
+use jgl::player::{build_player, Build};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "juggle65",
+    version,
+    about = "Juggle65: lossless 320x200x256 video for the stock MEGA65"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ScaleArg {
+    Fit,
+    Fill,
+    Stretch,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PaletteArg {
+    Scene,
+    Global,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DisplayArg {
+    Auto,
+    Pal,
+    Ntsc,
+    Any,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Encode a video file into a Juggle65 stream
+    Encode {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// 25, 30, 50 or 60 (30/60 = NTSC 29.97/59.94; 30x/60x exact)
+        #[arg(long, default_value = "25")]
+        fps: String,
+        #[arg(long, value_enum, default_value = "fit")]
+        scale: ScaleArg,
+        /// Displayed width/height of one MEGA65 pixel
+        #[arg(long, default_value_t = 1.0)]
+        par: f64,
+        #[arg(long)]
+        start: Option<f64>,
+        #[arg(long)]
+        duration: Option<f64>,
+        #[arg(long, value_enum, default_value = "scene")]
+        palette: PaletteArg,
+        #[arg(long, default_value_t = 0.45)]
+        scene_threshold: f32,
+        /// Ordered dither strength, 0 = off
+        #[arg(long, default_value_t = 8.0)]
+        dither: f32,
+        /// Tile stabilisation threshold
+        #[arg(long, default_value_t = 4.0)]
+        stabilise: f32,
+        #[arg(long, default_value_t = 2.0)]
+        pixel_stabilise: f32,
+        /// A tile is kept only if no pixel gets worse than this times --stabilise (0 = no cap)
+        #[arg(long, default_value_t = 2.0)]
+        stabilise_max: f32,
+        #[arg(long)]
+        no_audio: bool,
+        #[arg(long, default_value_t = 22050)]
+        audio_rate: u32,
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(8..=16))]
+        audio_bits: u32,
+        #[arg(long)]
+        stereo: bool,
+        /// PSID tune to play during the video
+        #[arg(long)]
+        sid: Option<PathBuf>,
+        #[arg(long)]
+        sid_song: Option<u32>,
+        /// SD card read speed to fit, MB/s (an R6 delivers 0.69-0.77 during playback)
+        #[arg(long, default_value_t = 0.66)]
+        sd_rate: f64,
+        /// Longest buffering before playback starts, seconds
+        #[arg(long, default_value_t = 3.0)]
+        preroll: f64,
+        #[arg(long)]
+        no_rate_control: bool,
+        /// Per-frame checksums for verify players
+        #[arg(long)]
+        checksums: bool,
+        #[arg(long, value_enum, default_value = "auto")]
+        display: DisplayArg,
+        #[arg(long)]
+        title: Option<String>,
+        /// Write a JSON report
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Also write a player PRG for this file
+        #[arg(long)]
+        player: bool,
+        /// Also write a D81 disk image holding that player
+        #[arg(long)]
+        d81: bool,
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Show a stream's header and what it is made of
+    Info { file: PathBuf },
+    /// Decode a stream on the PC and check its checksums
+    Verify {
+        file: PathBuf,
+        /// Write PNGs of every --every'th frame into this folder
+        #[arg(long)]
+        png: Option<PathBuf>,
+        #[arg(long, default_value_t = 25)]
+        every: u32,
+    },
+    /// Write a player PRG that opens a given file
+    Player {
+        #[arg(short, long, default_value = "JUGGLE65.PRG")]
+        output: PathBuf,
+        /// File name the player opens
+        #[arg(long, default_value = "VIDEO.JGL")]
+        file: String,
+        /// Record per-frame timings
+        #[arg(long)]
+        bench: bool,
+        /// Check frame checksums
+        #[arg(long)]
+        verify_build: bool,
+    },
+    /// Put player PRG(s) on a D81 image
+    D81 {
+        output: PathBuf,
+        files: Vec<PathBuf>,
+        #[arg(long, default_value = "JUGGLE65")]
+        label: String,
+    },
+}
+
+fn default_output(input: &Path) -> PathBuf {
+    let stem: String = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "VIDEO".into());
+    let mut s: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_uppercase();
+    if s.is_empty() {
+        s = "VIDEO".into();
+    }
+    PathBuf::from(format!("{s}.JGL"))
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Encode {
+            input,
+            output,
+            fps,
+            scale,
+            par,
+            start,
+            duration,
+            palette,
+            scene_threshold,
+            dither,
+            stabilise,
+            pixel_stabilise,
+            stabilise_max,
+            no_audio,
+            audio_rate,
+            audio_bits,
+            stereo,
+            sid,
+            sid_song,
+            sd_rate,
+            preroll,
+            no_rate_control,
+            checksums,
+            display,
+            title,
+            report,
+            player,
+            d81,
+            quiet,
+        } => {
+            let o = Options {
+                fps,
+                scale: match scale {
+                    ScaleArg::Fit => Scale::Fit,
+                    ScaleArg::Fill => Scale::Fill,
+                    ScaleArg::Stretch => Scale::Stretch,
+                },
+                par,
+                start,
+                duration,
+                palette: match palette {
+                    PaletteArg::Scene => PaletteMode::Scene,
+                    PaletteArg::Global => PaletteMode::Global,
+                },
+                scene_threshold,
+                dither,
+                tile_t: stabilise,
+                tile_max: stabilise_max,
+                pix_t: pixel_stabilise,
+                audio: !no_audio,
+                audio_rate,
+                audio_channels: if stereo { 2 } else { 1 },
+                audio_bits,
+                sid,
+                sid_song,
+                sd_rate: sd_rate * 1e6,
+                rate_control: !no_rate_control,
+                preroll_s: preroll,
+                checksums,
+                display: match display {
+                    DisplayArg::Auto => Display::Auto,
+                    DisplayArg::Pal => Display::Pal,
+                    DisplayArg::Ntsc => Display::Ntsc,
+                    DisplayArg::Any => Display::Any,
+                },
+                title: title.unwrap_or_default(),
+                ..Options::default()
+            };
+            let out = output.unwrap_or_else(|| default_output(&input));
+            let tty = std::io::stderr().is_terminal();
+            let rep = encoder::encode(&input, &out, &o, &mut |e| {
+                if quiet {
+                    return true;
+                }
+                match e {
+                    Event::Log(s) if tty => eprintln!("\r{s:<70}"),
+                    Event::Log(s) => eprintln!("{s}"),
+                    Event::Progress { phase, done, total } if tty => {
+                        eprint!("\r  {}: {done}/{total}      ", phase.label());
+                        let _ = std::io::stderr().flush();
+                    }
+                    _ => {}
+                }
+                true
+            })?;
+            if let Some(p) = report {
+                std::fs::write(p, serde_json::to_string_pretty(&rep)?)?;
+            }
+            if player || d81 {
+                let name = out.file_name().unwrap().to_string_lossy().to_uppercase();
+                let prg = build_player(&name, Build::Plain)?;
+                let prg_path = out.with_extension("PRG");
+                std::fs::write(&prg_path, &prg)?;
+                eprintln!("player for {name}: {}", prg_path.display());
+                if d81 {
+                    let d81_path = out.with_extension("D81");
+                    let stem = out.file_stem().unwrap().to_string_lossy().to_uppercase();
+                    std::fs::write(&d81_path, jgl::d81::make_d81(&[(stem.clone(), prg)], &stem)?)?;
+                    eprintln!("disk image: {}", d81_path.display());
+                }
+            }
+        }
+        Cmd::Info { file } => {
+            let data = std::fs::read(&file)?;
+            let h = Header::unpack(&data)?;
+            let v = serde_json::to_value(&h)?;
+            for (k, val) in v.as_object().unwrap() {
+                println!("{k:12} {val}");
+            }
+            let mut tot = std::collections::BTreeMap::new();
+            let (mut s, end) = (SECTOR, (SECTOR + h.stream_len as usize).min(data.len()));
+            while s + 3 <= end {
+                let t = data[s];
+                let ln = data[s + 1] as usize | (data[s + 2] as usize) << 8;
+                *tot.entry(t).or_insert(0usize) += ln + 3;
+                s += 3 + ln;
+            }
+            for (t, v) in tot {
+                let name = match t {
+                    CH_VIDEO => "video".to_string(),
+                    CH_AUDIO => "audio".to_string(),
+                    CH_PALETTE => "palette".to_string(),
+                    CH_FRAME => "frame".to_string(),
+                    CH_SID => "sid".to_string(),
+                    CH_END => "end".to_string(),
+                    t => format!("{t:#x}"),
+                };
+                println!("chunks {name:8} {v:10} bytes");
+            }
+        }
+        Cmd::Verify { file, png, every } => {
+            let data = std::fs::read(&file)?;
+            if let Some(dir) = &png {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut n = 0;
+            jgl::refdec::decode(&data, |e| {
+                if let jgl::refdec::Event::Frame { n: f, lin, pal } = e {
+                    n += 1;
+                    if let Some(dir) = &png {
+                        if f % every.max(1) == 0 {
+                            let rgb = jgl::refdec::frame_rgb(lin, pal);
+                            let file = std::fs::File::create(dir.join(format!("f{f:05}.png")))?;
+                            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W as u32, H as u32);
+                            enc.set_color(png::ColorType::Rgb);
+                            enc.set_depth(png::BitDepth::Eight);
+                            enc.write_header()?.write_image_data(&rgb)?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            println!("{n} frames decoded, stream consistent");
+        }
+        Cmd::Player {
+            output,
+            file,
+            bench,
+            verify_build,
+        } => {
+            let build = match (bench, verify_build) {
+                (true, true) => bail!("choose --bench or --verify-build"),
+                (true, false) => Build::Bench,
+                (false, true) => Build::Verify,
+                _ => Build::Plain,
+            };
+            std::fs::write(&output, build_player(&file, build)?)?;
+            println!("{}", output.display());
+        }
+        Cmd::D81 { output, files, label } => {
+            let mut list = Vec::new();
+            for f in &files {
+                list.push((f.file_name().unwrap().to_string_lossy().to_string(), std::fs::read(f)?));
+            }
+            std::fs::write(&output, jgl::d81::make_d81(&list, &label)?)?;
+            println!("{}", output.display());
+        }
+    }
+    Ok(())
+}
