@@ -1,6 +1,8 @@
 //! Juggle65 app: encode videos for the MEGA65 with a window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
+
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, Vec2};
 use jgl::encoder::{self, Cancelled, Display, Event, Options, PaletteMode, Phase, Report};
 use jgl::format::{H, W};
@@ -37,6 +39,8 @@ struct Settings {
     start: f64,
     use_duration: bool,
     duration: f64,
+    /// Presets pick NTSC frame rates
+    ntsc: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +54,7 @@ impl Default for Settings {
             start: 0.0,
             use_duration: false,
             duration: 10.0,
+            ntsc: false,
         }
     }
 }
@@ -80,11 +85,28 @@ struct Playback {
     playing: bool,
     next_at: f64,
     name: String,
+    /// The file's sound; while playing, its position is the clock.
+    audio: Option<audio::Audio>,
+    sound_note: String,
 }
 
 impl Playback {
     fn open(path: &Path) -> anyhow::Result<Playback> {
-        let mut stream = Stream::new(Arc::new(std::fs::read(path)?))?;
+        let data = Arc::new(std::fs::read(path)?);
+        let (audio, sound_note) = match jgl::refdec::audio_track(&data) {
+            Ok(Some(track)) => match audio::Audio::start(track) {
+                Ok(a) => (Some(a), String::new()),
+                Err(e) => (None, format!("no sound: {e}")),
+            },
+            Ok(None) => (None, "no sound in this file".into()),
+            Err(e) => (None, format!("no sound: {e:#}")),
+        };
+        let mut stream = Stream::new(data)?;
+        let sound_note = if audio.is_none() && stream.header.flags & jgl::format::F_SID != 0 {
+            "the SID tune is not played here".to_string()
+        } else {
+            sound_note
+        };
         let mut snaps = Vec::new();
         loop {
             if stream.next_index() % SNAP_EVERY == 0 {
@@ -108,7 +130,40 @@ impl Playback {
             playing: false,
             next_at: 0.0,
             name,
+            audio,
+            sound_note,
         })
+    }
+
+    /// First audio sample of frame n.
+    fn sample_of(&self, n: u32) -> u64 {
+        let h = &self.stream.header;
+        jgl::format::frame_start_sample(n as u64, h.audio_rate as u64, h.fps_num as u64, h.fps_den.max(1) as u64)
+    }
+
+    /// The frame that audio sample `pos` belongs to.
+    fn frame_at(&self, pos: u64) -> u32 {
+        let h = &self.stream.header;
+        let per = h.audio_rate as f64 * h.fps_den.max(1) as f64 / h.fps_num.max(1) as f64;
+        let mut n = ((pos as f64 / per.max(1e-9)) as u32).min(self.frames - 1);
+        while n + 1 < self.frames && self.sample_of(n + 1) <= pos {
+            n += 1;
+        }
+        while n > 0 && self.sample_of(n) > pos {
+            n -= 1;
+        }
+        n
+    }
+
+    fn set_playing(&mut self, on: bool) {
+        self.playing = on;
+        self.next_at = 0.0;
+        if let Some(a) = &self.audio {
+            if on {
+                a.seek(self.sample_of(self.shown));
+            }
+            a.set_playing(on);
+        }
     }
 
     /// Decode frame n and return its RGB.
@@ -159,13 +214,46 @@ struct App {
     test_shot: Option<PathBuf>,
     test_encode: bool,
     frames: u64,
+    play_started: Option<std::time::Instant>,
 }
 
-const FPS_CHOICES: [(&str, &str); 4] = [
-    ("25", "25 fps · PAL (recommended)"),
-    ("30", "30 fps · NTSC (29.97)"),
+const FPS_CHOICES: [(&str, &str); 8] = [
+    ("12.5", "12.5 fps · PAL"),
+    ("16.67", "16.67 fps · PAL"),
+    ("25", "25 fps · PAL"),
     ("50", "50 fps · PAL"),
+    ("15", "15 fps · NTSC (14.99)"),
+    ("20", "20 fps · NTSC (19.98)"),
+    ("30", "30 fps · NTSC (29.97)"),
     ("60", "60 fps · NTSC (59.94)"),
+];
+
+/// Presets: (name, PAL rate, NTSC rate, card MB/s, explanation).
+const PRESETS: [(&str, &str, &str, f64, &str); 3] = [
+    (
+        "Classic",
+        "16.67",
+        "15",
+        0.66,
+        "16.67 fps (PAL) or 15 fps (NTSC) for today's core: each frame gets 40-45 KB of the card, \
+         so even camera footage rarely needs rate control. Smoothest picture, less fluid motion.",
+    ),
+    (
+        "Balanced",
+        "25",
+        "30",
+        0.66,
+        "25 fps (PAL) or 30 fps (NTSC) for today's core. Fine for computer graphics and animation; \
+         grainy camera footage gets some blocks where rate control has to step in.",
+    ),
+    (
+        "Fast SPI core",
+        "50",
+        "60",
+        1.5,
+        "50 fps (PAL) or 60 fps (NTSC) for a core with fast SD card access (about 1.5 MB/s). \
+         On today's core such a file would stall.",
+    ),
 ];
 const AUDIO_RATES: [u32; 5] = [11025, 16000, 22050, 32000, 44100];
 
@@ -222,6 +310,7 @@ impl App {
             test_shot: std::env::var_os("JUGGLE65_SCREENSHOT").map(PathBuf::from),
             test_encode: std::env::var_os("JUGGLE65_AUTOENCODE").is_some(),
             frames: 0,
+            play_started: None,
         }
         .with_test_input()
     }
@@ -247,7 +336,23 @@ impl App {
             self.start(ctx);
             self.test_encode = false;
         }
-        let idle = self.job.is_none() && !self.test_encode;
+        // JUGGLE65_PLAYMUTED=seconds: play the watched file muted for that long, then the screenshot
+        let play_for: Option<f64> = std::env::var("JUGGLE65_PLAYMUTED").ok().and_then(|v| v.parse().ok());
+        if let (Some(_), 8) = (play_for, self.frames) {
+            if let Some(pb) = &mut self.playback {
+                if let Some(a) = &pb.audio {
+                    a.set_muted(true);
+                }
+                pb.set_playing(true);
+            }
+            self.play_started = Some(std::time::Instant::now());
+        }
+        let played = match (play_for, self.play_started) {
+            (Some(t), Some(st)) => st.elapsed().as_secs_f64() >= t,
+            (Some(_), None) => false,
+            _ => true,
+        };
+        let idle = self.job.is_none() && !self.test_encode && played;
         if idle && self.frames > 20 {
             if let Some(path) = self.test_shot.take() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
@@ -444,11 +549,26 @@ impl App {
     }
 
     fn seek_to(&mut self, ctx: &egui::Context, n: u32) {
+        self.show_frame(ctx, n, true);
+    }
+
+    /// Show frame n; `move_sound`: also move the sound there (not when following it).
+    fn show_frame(&mut self, ctx: &egui::Context, n: u32, move_sound: bool) {
         let Some(pb) = &mut self.playback else { return };
         match pb.seek(n) {
             Ok(rgb) => {
+                if move_sound {
+                    if let Some(a) = &pb.audio {
+                        a.seek(pb.sample_of(pb.shown));
+                    }
+                }
+                let note = if pb.sound_note.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", pb.sound_note)
+                };
                 let label = format!(
-                    "{} · frame {} of {} · {} (no sound)",
+                    "{} · frame {} of {} · {}{note}",
                     pb.name,
                     pb.shown + 1,
                     pb.frames,
@@ -469,6 +589,20 @@ impl App {
         if !pb.playing {
             return;
         }
+        if let Some((pos, end, rate)) = pb.audio.as_ref().map(|a| (a.position(), a.at_end(), a.rate())) {
+            // the sound is the clock
+            let target = pb.frame_at(pos);
+            if end {
+                pb.set_playing(false);
+            }
+            let next = pb.sample_of((target + 1).min(pb.frames));
+            let wait = (next.saturating_sub(pos) as f64 / rate.max(1) as f64).clamp(0.002, 0.04);
+            if target != pb.shown {
+                self.show_frame(ctx, target, false);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
         let step = 1.0 / pb.fps();
         if pb.next_at == 0.0 {
             pb.next_at = now;
@@ -477,7 +611,7 @@ impl App {
         while now >= pb.next_at {
             pb.next_at += step;
             if target + 1 >= pb.frames {
-                pb.playing = false;
+                pb.set_playing(false);
                 break;
             }
             target += 1;
@@ -532,7 +666,7 @@ impl App {
                 seek = Some((shown + 1).min(frames - 1));
             }
             let mut pos = shown;
-            let w = (ui.available_width() - 150.0).max(80.0);
+            let w = (ui.available_width() - 230.0).max(80.0);
             ui.spacing_mut().slider_width = w;
             let r = ui.add(egui::Slider::new(&mut pos, 0..=frames - 1).show_value(false));
             if r.changed() {
@@ -540,15 +674,22 @@ impl App {
             }
             if let Some(pb) = &self.playback {
                 ui.label(RichText::new(format!("{} / {}", pb.time(shown), pb.time(frames - 1))).monospace());
+                if let Some(a) = &pb.audio {
+                    let mut on = !a.muted();
+                    if ui.checkbox(&mut on, "Sound").changed() {
+                        a.set_muted(!on);
+                    }
+                }
             }
         });
         if let Some(pb) = &mut self.playback {
             if toggle {
-                pb.playing = !pb.playing;
-                pb.next_at = 0.0;
-                if pb.playing && pb.shown + 1 >= pb.frames {
+                let on = !pb.playing;
+                if on && pb.shown + 1 >= pb.frames {
+                    pb.shown = 0;
                     seek = Some(0);
                 }
+                pb.set_playing(on);
             }
             if seek.is_some() && toggle == false && pb.playing {
                 pb.next_at = 0.0;
@@ -613,7 +754,34 @@ impl App {
             });
 
             let o = &mut self.s.opts;
+            let ntsc = &mut self.s.ntsc;
             egui::CollapsingHeader::new(RichText::new("Picture").strong()).default_open(true).show(ui, |ui| {
+                let current = PRESETS.iter().find(|p| {
+                    (o.fps == p.1 || o.fps == p.2) && (o.sd_rate / 1e6 - p.3).abs() < 0.005
+                });
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_label("Preset")
+                        .selected_text(current.map_or("Custom", |p| p.0))
+                        .show_ui(ui, |ui| {
+                            for p in PRESETS {
+                                if ui.selectable_label(current.is_some_and(|c| c.0 == p.0), p.0).on_hover_text(p.4).clicked() {
+                                    o.fps = if *ntsc { p.2 } else { p.1 }.to_string();
+                                    o.sd_rate = p.3 * 1e6;
+                                }
+                            }
+                        });
+                    let before = *ntsc;
+                    ui.radio_value(ntsc, false, "PAL");
+                    ui.radio_value(ntsc, true, "NTSC");
+                    if *ntsc != before {
+                        if let Some(p) = current {
+                            o.fps = if *ntsc { p.2 } else { p.1 }.to_string();
+                        }
+                    }
+                });
+                if let Some(p) = current {
+                    ui.label(RichText::new(p.4).small().weak());
+                }
                 let cur = FPS_CHOICES.iter().find(|c| c.0 == o.fps).map_or(o.fps.clone(), |c| c.1.to_string());
                 egui::ComboBox::from_label("Frame rate").selected_text(cur).show_ui(ui, |ui| {
                     for (v, label) in FPS_CHOICES {

@@ -15,3 +15,4 @@ eframe = { version = "0.37", default-features = false, features = ["default_font
 rfd = "0.18"
 serde.workspace = true
 png = "0.18"
+cpal = "0.17"

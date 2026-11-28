@@ -288,3 +288,61 @@ impl Stream {
         Ok(self.advance()?.map(|n| (n, self.last_rgb())))
     }
 }
+
+/// A file's PCM sound as one track.
+pub struct AudioTrack {
+    /// Samples a second (the header's audio rate).
+    pub rate: u32,
+    pub channels: usize,
+    /// Interleaved, -1..1.
+    pub samples: Vec<f32>,
+}
+
+/// The PCM sound of a file, None if it has none.  Audio chunks hold
+/// consecutive samples (stereo: the left block, then the right block);
+/// frame n starts at `frame_start_sample(n, rate, fps_num, fps_den)`.
+pub fn audio_track(data: &[u8]) -> Result<Option<AudioTrack>> {
+    let hdr = Header::unpack(&data[..SECTOR.min(data.len())])?;
+    if hdr.flags & F_AUDIO == 0 || hdr.audio_rate == 0 {
+        return Ok(None);
+    }
+    let channels = if hdr.flags & F_STEREO != 0 { 2 } else { 1 };
+    let bytes = if hdr.flags & F_AUDIO16 != 0 { 2 } else { 1 };
+    let sample = |b: &[u8], i: usize| -> f32 {
+        if bytes == 2 {
+            i16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as f32 / 32768.0
+        } else {
+            b[i] as i8 as f32 / 128.0
+        }
+    };
+    let mut samples = Vec::new();
+    let (mut s, end) = (SECTOR, (SECTOR + hdr.stream_len as usize).min(data.len()));
+    while s + 3 <= end {
+        let t = data[s];
+        let ln = data[s + 1] as usize | (data[s + 2] as usize) << 8;
+        if s + 3 + ln > data.len() {
+            bail!("truncated chunk at {s}");
+        }
+        let body = &data[s + 3..s + 3 + ln];
+        s += 3 + ln;
+        match t {
+            CH_AUDIO => {
+                let n = ln / (bytes * channels);
+                let block = n * bytes;
+                for i in 0..n {
+                    samples.push(sample(body, i));
+                    if channels == 2 {
+                        samples.push(sample(&body[block..], i));
+                    }
+                }
+            }
+            CH_END => break,
+            _ => {}
+        }
+    }
+    Ok(Some(AudioTrack {
+        rate: hdr.audio_rate,
+        channels,
+        samples,
+    }))
+}

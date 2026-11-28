@@ -51,7 +51,9 @@ class Options:
 
 FPS_MAP = {"25": Fraction(25), "50": Fraction(50), "30": Fraction(30000, 1001),
            "60": Fraction(60000, 1001), "30x": Fraction(30), "60x": Fraction(60),
-           "29.97": Fraction(30000, 1001), "59.94": Fraction(60000, 1001)}
+           "29.97": Fraction(30000, 1001), "59.94": Fraction(60000, 1001),
+           "12.5": Fraction(25, 2), "16.67": Fraction(50, 3), "15": Fraction(15000, 1001),
+           "20": Fraction(20000, 1001)}
 
 
 def log(o, *a):

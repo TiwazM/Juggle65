@@ -21,14 +21,31 @@ from the SD card as `.JGL` files. The codec reproduces the indexed frames exactl
 `rust/` holds a desktop app: open or drop a video, pick the frame rate,
 press Encode. It shows each frame as it will look on the MEGA65 while it
 encodes, says whether the video will play without a stall at the card speed
-you set, lets you play, pause, step and scrub through the result (or any
-other `.JGL`, opened or dropped on the window; picture only), and writes the video
+you set, lets you play, pause, step and scrub through the result with its
+sound (or any other `.JGL`, opened or dropped on the window), and writes the video
 (`.JGL`), the player (`.PRG`) and a disk image holding the player (`.D81`).
 The same encoder is also a command-line tool, `juggle65`, with the options of
 `juggle65.py` below and no need for Python (the 62 s test clip: 13 s at
 25 fps, 32 s at 50 fps, against 18 s and 37 s in Python). With denoise off
 (`--denoise 0`; the Python encoder has none) both encoders make streams of the
 same size and the same playback timing.
+
+**Frame rate decides how much of the card each frame gets** (0.66 MB/s on
+today's core, audio included). On 20 s of a grainy 1987 music video:
+
+| frame rate | per frame | frames rate control had to stabilise harder |
+|---|---|---|
+| 12.5 fps PAL / 15 fps NTSC | 47–49 KB | none |
+| 16.67 fps PAL | 45 KB | 4% |
+| 20 fps NTSC | 38 KB | 48% |
+| 25 fps PAL / 30 fps NTSC | 25–30 KB | 65–69% |
+| 25 or 50 fps at 1.5 MB/s (a core with fast SD access) | 26–54 KB | none |
+
+The app's presets follow this: **Classic** (16.67 / 15 fps), **Balanced**
+(25 / 30 fps, the default; fine for computer graphics) and **Fast SPI core**
+(50 / 60 fps at 1.5 MB/s, for a future core). Each frame is shown for a whole
+number of vblanks. `juggle65 wav FILE.JGL -o FILE.wav` writes a stream's
+sound as the MEGA65 plays it.
 
 The app and `juggle65` also smooth the picture before quantising
 (**Denoise**, `--denoise`, 3 by default; 0 turns it off). Film grain and
@@ -71,7 +88,7 @@ Options that matter:
 
 | option | default | |
 |---|---|---|
-| `--fps` | 25 | 25, 50 (PAL display); 30, 60 (NTSC: 29.97/59.94); `30x`/`60x` exact. 25 or 30 suit the current core's card speed best: at 50/60 fps busy scenes need rate control, which shows as blocks |
+| `--fps` | 25 | PAL display: 12.5, 16.67, 25, 50. NTSC: 15, 20, 30, 60 (14.99 … 59.94); `30x`/`60x` exact. The lower the rate, the more of the card each frame gets (see the table above) |
 | `--scale` | fit | `fit` (letterbox), `fill` (crop), `stretch` |
 | `--audio-rate`, `--audio-bits`, `--stereo` | 22050, 16, mono | the rate is moved to the nearest one the audio DMA can play exactly (22050 becomes 22018 Hz) |
 | `--no-audio` | | |

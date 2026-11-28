@@ -48,7 +48,7 @@ enum Cmd {
         input: PathBuf,
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// 25, 30, 50 or 60 (30/60 = NTSC 29.97/59.94; 30x/60x exact)
+        /// PAL: 12.5, 16.67, 25, 50.  NTSC: 15, 20, 30, 60 (= 14.99 ... 59.94; 30x/60x exact)
         #[arg(long, default_value = "25")]
         fps: String,
         #[arg(long, value_enum, default_value = "fit")]
@@ -128,6 +128,12 @@ enum Cmd {
         png: Option<PathBuf>,
         #[arg(long, default_value_t = 25)]
         every: u32,
+    },
+    /// Write a stream's sound to a WAV file (16-bit PCM, as the MEGA65 plays it)
+    Wav {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
     },
     /// Write a player PRG that opens a given file
     Player {
@@ -327,6 +333,40 @@ fn main() -> Result<()> {
                 Ok(())
             })?;
             println!("{n} frames decoded, stream consistent");
+        }
+        Cmd::Wav { file, output } => {
+            let data = std::fs::read(&file)?;
+            let Some(t) = jgl::refdec::audio_track(&data)? else {
+                bail!("{} has no PCM sound", file.display());
+            };
+            let pcm: Vec<u8> = t
+                .samples
+                .iter()
+                .flat_map(|v| ((v * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes())
+                .collect();
+            let ch = t.channels as u16;
+            let mut w = Vec::with_capacity(44 + pcm.len());
+            w.extend_from_slice(b"RIFF");
+            w.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+            w.extend_from_slice(b"WAVEfmt ");
+            w.extend_from_slice(&16u32.to_le_bytes());
+            w.extend_from_slice(&1u16.to_le_bytes());
+            w.extend_from_slice(&ch.to_le_bytes());
+            w.extend_from_slice(&t.rate.to_le_bytes());
+            w.extend_from_slice(&(t.rate * 2 * ch as u32).to_le_bytes());
+            w.extend_from_slice(&(2 * ch).to_le_bytes());
+            w.extend_from_slice(&16u16.to_le_bytes());
+            w.extend_from_slice(b"data");
+            w.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+            w.extend_from_slice(&pcm);
+            std::fs::write(&output, w)?;
+            println!(
+                "{}: {:.1} s, {} Hz, {} channel(s)",
+                output.display(),
+                t.samples.len() as f64 / t.channels as f64 / t.rate as f64,
+                t.rate,
+                t.channels
+            );
         }
         Cmd::Player {
             output,
