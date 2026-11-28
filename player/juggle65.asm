@@ -15,6 +15,9 @@
 ;     decoding, copy the 512 bytes out with one DMA job when the controller
 ;     is idle again, issue the next read.
 ;   * Sectors land in a 128 KB ring in banks 2-3 (ROM area, write-enabled).
+;     When the ring is full, further sectors wait in a 7 MB buffer in attic
+;     RAM and are pumped into the ring as it frees up, so a card slower than
+;     the stream's peaks still keeps up once a few seconds are buffered.
 ;   * The stream is a sequence of chunks.  Video chunks hold ops that the CPU
 ;     parses and the DMAgic executes: fills, copies from the ring (literals),
 ;     copies from the other frame buffer (unchanged or moved runs), masked
@@ -41,6 +44,7 @@
 ;         $2001-$4FFF player, $5000-$57FF extents, $5800 header copy,
 ;         $5900 partition table copy, $5E00 DMA jobs, $5F00 base page.
 ;         Free for a SID tune: $0400-$1FFF, $6000-$CFFF, $E000-$FFF9.
+; attic $8000000 bench records, $8100000-$87FFFFF stream buffer (7 MB)
 ; bank 1  $10000 screen map A, $10800 screen map B, $12000 left/mono audio
 ;         ring, $18000 right audio ring
 ; bank 2-3  stream ring        bank 4  frame buffer A    bank 5  frame buffer B
@@ -58,6 +62,12 @@ FB_B        = $05
 AUD_L       = $2000         ; in bank 1
 AUD_R       = $8000
 AUD_BYTES   = $6000
+ATTIC_MB    = $81           ; attic stream buffer: $8100000-$87FFFFF
+ATTIC_BLKS  = 112           ; its size in 64 KB blocks (7 MB)
+ATTIC_PAGES = ATTIC_BLKS * 256
+PUMP_PAGES  = 4             ; attic -> ring: at most 1 KB per step (~420 us)
+PUMP_INFL   = 1             ; ... 256 bytes (1.6 raster lines) while a read is in flight,
+PUMP_WINDOW = 6             ; ... started in its first 6 lines (R6: a read takes ~9)
 
 ; chunk types
 CH_VIDEO    = $01
@@ -105,6 +115,8 @@ JT_SD       = 63            ; SD sector buffer -> ring
 JT_IO       = 84            ; ring -> I/O (palette)
 JT_ATTIC    = 105           ; base page -> attic RAM (bench records)
 JT_CLR      = 126           ; fills from setup code
+JT_SDA      = 147           ; SD sector buffer -> attic buffer
+JT_PUMP     = 168           ; attic buffer -> ring
 
 ; ------------------------------------------------------------ base page ($5F00)
 rp          = $00   ; 4  stream ring read pointer (28-bit flat)
@@ -115,7 +127,7 @@ n           = $08   ; 2  op length
 dn          = $0a   ; 2  DMA count
 tmp         = $0c   ; 4
 tmp2        = $10   ; 4
-written     = $14   ; 4  stream bytes that have reached the ring
+written     = $14   ; 4  stream bytes that have reached the ring (a multiple of 512)
 cstart      = $18   ; 4  stream offset of the current chunk (all before is free)
 clen        = $1c   ; 2  current chunk body length
 ctype       = $1e   ; 1
@@ -149,7 +161,14 @@ clk_r       = $59   ; 2
 clk_n       = $5b   ; 2
 sid_on      = $5d   ; 1
 errcode     = $5e   ; 1
-sd_t0       = $5f   ; 2  throttle: tick at which the read was issued
+sd_t0       = $5f   ; 2  raster line at which the read was issued
+awritten    = $61   ; 4  stream bytes read from the card; [written, awritten) is in the attic
+aw_blk      = $65   ; 1  attic 64 KB block of offset awritten
+ar_blk      = $66   ; 1  attic 64 KB block of offset written
+plen        = $67   ; 1  pump: pages to move
+apg         = $68   ; 2  pages waiting in the attic buffer
+pidle       = $6a   ; 1  bit 7: the reader runs from a wait loop (pump freely)
+pchk        = $6f   ; 1  bit 7: while decoding, see about pumping during this read
 digits      = $d0   ; 10 print_dec (shares b_rec: only used on the final screens)
 b_ptr       = $6b   ; 4  bench: attic pointer
 sectors     = $71   ; 4  sectors read
@@ -198,6 +217,8 @@ sdb_v0      = $fa   ; 2  SD bench: vblank at the start
 sdb_vbl     = $fc   ; 2  SD bench: vblanks taken
 sdb_kbs     = $e0   ; 2  SD bench: KB/s
 dmaspd      = $e7   ; 16 bench: DMA speed probes
+aspd        = $fe   ; 2  bench: CIA ticks for 64000 bytes attic -> chip
+PROBES      = JOBS+$f0      ; 8  bench, CIA ticks: 64000 B chip->attic, 125 SD->attic, 125 SD->ring, 32 pump jobs
 
 ; ------------------------------------------------------------------ macros
 !macro HYPPO .trap {
@@ -215,13 +236,10 @@ dmaspd      = $e7   ; 16 bench: DMA speed probes
 +
 }
 
-; service the SD controller if it has finished and the reader has work
+; run the reader (SD controller and attic pump) if it has work
 !macro SDPOLL {
     bit sd_act
     bpl +
-    lda $d680
-    and #$03
-    bne +
     jsr sd_service
 +
 }
@@ -1269,6 +1287,14 @@ stream_reset:
     sta cstart+2
     sta cstart+3
     sta sd_pend
+    sta awritten
+    sta awritten+1
+    sta awritten+2
+    sta awritten+3
+    sta aw_blk
+    sta ar_blk
+    sta pidle
+    sta pchk
     sta wp
     sta wp+1
     sta rp
@@ -1344,11 +1370,29 @@ ext_advance:                ; step the cursor one sector
     jsr ext_load
 +   rts
 
-; --- called when the controller is idle and sd_act is set
+; --- the reader, run by SDPOLL while sd_act is set.  Three steps:
+;   1. a finished read: the sector goes into the ring if nothing waits in the
+;      attic buffer and the ring has room, else into the attic buffer;
+;   2. the next read, if the attic buffer could take the sector;
+;   3. while the card reads, the pump: attic buffer -> ring, PUMP_PAGES pages
+;      at most (attic RAM reads cost about 16 cycles a byte, so a pump step is
+;      kept shorter than a sector read).  From the wait loops (pidle) it pumps
+;      whenever the ring has room; while a frame is decoded only when the ring
+;      is half empty, so the pump mostly uses the time spent waiting for the
+;      vblank and heavy frames are not slowed down.
+; `written` counts stream bytes in the ring, `awritten` bytes read from the
+; card; [written, awritten) waits in the attic buffer at offset mod 7 MB.
+; Both are multiples of 512, so an attic address is a 64 KB block index
+; (aw_blk, ar_blk) plus bits 8-15 of the offset.
+!zone reader
 sd_service:
     bit sd_pend
     bmi +
     jmp .issue
++   lda $d680
+    and #$03
+    beq +
+    jmp .busy               ; the read is still running
 +
 !if THROTTLE {
     ; emulated card: the sector is ready THROTTLE/8 raster lines after the
@@ -1359,14 +1403,16 @@ sd_service:
     sta stmp
     txa
     sbc sd_t0+1
+    sta stmp+1
     bpl +
     clc                     ; wrapped: + lines per frame
     lda stmp
     adc nlines
     sta stmp
-    lda #0
+    lda stmp+1
     adc nlines+1
-+   sta stmp+1              ; elapsed lines (0..nlines-1)
+    sta stmp+1              ; elapsed lines (0..nlines-1)
++
     asl stmp                ; x 8
     rol stmp+1
     asl stmp
@@ -1381,7 +1427,7 @@ sd_service:
     cmp #<THROTTLE
     bcs +
 .notyet:
-    rts
+    jmp .busy
 +
 }
     lda $d680
@@ -1393,8 +1439,12 @@ sd_service:
 !if BENCH {
     inw b_rec+10            ; sectors read during this frame
 }
-    ; the sector -> ring
-    lda wp
+    jsr attic_pages
+    bne .to_attic           ; others wait before it: keep the order
+    jsr ring_free
+    cmp #2
+    bcc .to_attic
+    lda wp                  ; the sector -> ring
     sta JOBS+JT_SD+J_DST
     lda wp+1
     sta JOBS+JT_SD+J_DST+1
@@ -1402,23 +1452,38 @@ sd_service:
     sta JOBS+JT_SD+J_DST+2
     lda #JT_SD
     sta $d705
+    lda #2
+    jsr ring_advance
+    jmp .stored
+.to_attic:
+    lda awritten+1          ; the sector -> attic buffer
+    sta JOBS+JT_SDA+J_DST+1
+    lda aw_blk
+    and #$0f
+    sta JOBS+JT_SDA+J_DST+2
+    lda aw_blk
+    lsr
+    lsr
+    lsr
+    lsr
     clc
-    lda wp+1
+    adc #ATTIC_MB
+    sta JOBS+JT_SDA+J_DSTMB
+    lda #JT_SDA
+    sta $d705
+.stored:
+    clc                     ; awritten += 512
+    lda awritten+1
     adc #2
-    sta wp+1
-    bne +
-    inc wp+2
-    lda wp+2
-    cmp #RING_BANK+2
-    bne +
-    lda #RING_BANK
-    sta wp+2
-+   clc
-    lda written+1
-    adc #2
-    sta written+1
+    sta awritten+1
     bcc +
-    inw written+2
+    inw awritten+2
+    inc aw_blk
+    lda aw_blk
+    cmp #ATTIC_BLKS
+    bne +
+    lda #0
+    sta aw_blk
 +   inc sectors
     bne +
     inc sectors+1
@@ -1426,39 +1491,25 @@ sd_service:
     inw sectors+2
 +   lda #0
     sta sd_pend
+
 .issue:
+    bit sd_pend
+    bmi .pump               ; a read is in flight
     lda file_left
     ora file_left+1
     ora file_left+2
     ora file_left+3
-    bne +
-    sta sd_act              ; the whole file is in
-    rts
-+   ; room for one more sector? (written - cstart) <= RING - 512
-    sec
-    lda written
-    sbc cstart
-    lda written+1
-    sbc cstart+1
-    sta stmp
-    lda written+2
-    sbc cstart+2
-    sta stmp+1
-    lda written+3
-    sbc cstart+3
-    bne .full
-    lda stmp+1              ; used < $1FE00  <=> hi16 < $01FE
-    cmp #$01
-    bcc .room
-    bne .full
-    lda stmp
-    cmp #$fe
-    bcc .room
-.full:
-    lda #0
-    sta sd_act
-    rts
-.room:
+    beq .pump
+    jsr attic_pages         ; room for one more sector in the attic buffer?
+    lda apg+1
+    cmp #>(ATTIC_PAGES - 2)
+    bcc .read
+    bne .pump
+    lda apg
+    cmp #<(ATTIC_PAGES - 2)
+    bcc .read
+    bne .pump
+.read:
     ldx #3
 -   lda ext_sec,x
     sta $d681,x
@@ -1466,13 +1517,12 @@ sd_service:
     bpl -
     lda #$02
     sta $d680
-!if THROTTLE {
-    jsr raster_now
+    jsr raster_now          ; when it was issued (for the pump, and THROTTLE)
     sta sd_t0
     stx sd_t0+1
-}
     lda #$80
     sta sd_pend
+    sta pchk                ; the pump may work early in this read
     jsr ext_advance
     lda file_left           ; file_left--
     bne +
@@ -1484,7 +1534,197 @@ sd_service:
 +++ dec file_left+2
 ++  dec file_left+1
 +   dec file_left
+                                ; (on to the pump while the card reads)
+
+.pump:                      ; while the card reads: attic buffer -> ring
+    jsr attic_pages
+    bne +
+    jmp .nopump
++
+    bit pidle               ; from a wait loop: pump whenever the ring has room
+    bmi .p_when
+    jsr ring_free           ; while decoding: only once the ring is half empty
+    cmp #254
+    beq .p_when
+.p_off:
+    lda #0                  ; not during the rest of this read
+    sta pchk
     rts
+.p_when:
+    ; a read in flight is collected late if a pump step is still running when
+    ; it finishes: in short steps, and only those that end before the read
+    ; does (on an R6 the card takes ~9 of the 312 lines a frame for a sector;
+    ; 256 bytes from attic RAM take 1.6)
+    ldy #PUMP_PAGES
+    bit sd_pend
+    bpl .p_size
+    jsr since_issue
+    cmp #PUMP_WINDOW
+    bcs .p_off
+    ldy #PUMP_INFL
+.p_size:
+    ; pages = min(waiting, Y, free in the ring, up to the next 64 KB)
+    sty plen
+    lda apg+1
+    bne +
+    lda apg
+    cmp plen
+    bcs +
+    sta plen
++
+    jsr ring_free
+    cmp plen
+    bcs +
+    sta plen
++   sec
+    lda #0
+    sbc written+1           ; pages to the next 64 KB of the offset (0 = 256)
+    beq +
+    cmp plen
+    bcs +
+    sta plen
++   lda plen
+    beq .nopump
+    lda written+1           ; attic (ar_blk, written bits 8-15) -> wp
+    sta JOBS+JT_PUMP+J_SRC+1
+    lda ar_blk
+    and #$0f
+    sta JOBS+JT_PUMP+J_SRC+2
+    lda ar_blk
+    lsr
+    lsr
+    lsr
+    lsr
+    clc
+    adc #ATTIC_MB
+    sta JOBS+JT_PUMP+J_SRCMB
+    lda wp
+    sta JOBS+JT_PUMP+J_DST
+    lda wp+1
+    sta JOBS+JT_PUMP+J_DST+1
+    lda wp+2
+    sta JOBS+JT_PUMP+J_DST+2
+    lda #0
+    sta JOBS+JT_PUMP+J_CNT
+    lda plen
+    sta JOBS+JT_PUMP+J_CNT+1
+    lda #JT_PUMP
+    sta $d705
+    lda plen
+    jmp ring_advance        ; (stays awake)
+.nopump:
+    lda #0
+    sta pchk
+    bit sd_pend
+    bmi +
+    sta sd_act              ; nothing in flight, to read or to pump: sleep
++   rts                     ; until a chunk is released
+
+.busy:                      ; a read is running.  From a wait loop: on to the
+    bit pidle               ; pump.  While decoding only if the pump may be
+    bmi +                   ; due in this read (pchk), so that the decoder's
+    bit pchk                ; polls stay cheap
+    bmi +
+    rts
++   jmp .issue
+
+; --- A = raster lines since the read was issued (wraps after a frame).  Keeps Y.
+since_issue:
+    jsr raster_now
+    sec
+    sbc sd_t0
+    sta stmp
+    txa
+    sbc sd_t0+1
+    sta stmp+1
+    bpl +
+    clc                     ; wrapped: + lines per frame
+    lda stmp
+    adc nlines
+    sta stmp
+    lda stmp+1
+    adc nlines+1
+    sta stmp+1
++   lda stmp+1
+    beq +
+    lda #255
+    rts
++   lda stmp
+    rts
+
+; --- apg = pages waiting in the attic buffer; Z set if none.  Keeps X, Y.
+attic_pages:
+    sec
+    lda awritten+1
+    sbc written+1
+    sta apg
+    lda awritten+2
+    sbc written+2
+    sta apg+1
+    ora apg
+    rts
+
+; --- A = free pages in the ring (even, at most 254).  Data from cstart on is
+; still needed; written - cstart is at most 128 KB.
+ring_free:
+    sec
+    lda written
+    sbc cstart
+    sta stmp
+    lda written+1
+    sbc cstart+1
+    sta stmp+1
+    lda written+2
+    sbc cstart+2
+    tax                     ; X:stmp+1 = used pages, rounded up below
+    lda stmp
+    beq +
+    inc stmp+1
+    bne +
+    inx
++   cpx #1
+    bcc .cap                ; under 64 KB used
+    bne .none               ; 128 KB used
+    lda stmp+1
+    beq .cap
+    eor #$ff                ; 256 - used pages
+    clc
+    adc #1
+    and #$fe
+    rts
+.cap:
+    lda #254
+    rts
+.none:
+    lda #0
+    rts
+
+; --- the ring took A pages at wp: advance wp, written and ar_blk
+ring_advance:
+    sta stmp
+    clc
+    adc wp+1
+    sta wp+1
+    bcc +
+    inc wp+2
+    lda wp+2
+    cmp #RING_BANK+2
+    bne +
+    lda #RING_BANK
+    sta wp+2
++   clc
+    lda written+1
+    adc stmp
+    sta written+1
+    bcc +
+    inw written+2
+    inc ar_blk
+    lda ar_blk
+    cmp #ATTIC_BLKS
+    bne +
+    lda #0
+    sta ar_blk
++   rts
 
 sd_error:
     lda #$45                ; clear the error and read the sector again
@@ -1567,7 +1807,11 @@ wait_avail:
 +   rts
 
 poll_once:
+    lda #$80
+    sta pidle
     +SDPOLL
+    lda #0
+    sta pidle
     lda $d610               ; a key stops playback
     beq +
     sta $d610
@@ -1605,10 +1849,34 @@ play:
     sta sid_dst
     lda H_SIDLOAD+1
     sta sid_dst+1
-    ; preroll: until the ring is full or the whole stream is in
--   jsr poll_once
+    ; preroll: until H_PREROLL bytes are read (or the whole stream), and the
+    ; ring is full or holds all that was read
+.pre:
+    jsr poll_once
     bit sd_act
-    bmi -
+    bpl .pre_done           ; the reader is idle: as full as it gets
+    lda awritten+3
+    cmp H_PREROLL+3
+    bcc .pre
+    bne .pre_fill
+    lda awritten+2
+    cmp H_PREROLL+2
+    bcc .pre
+    bne .pre_fill
+    lda awritten+1
+    cmp H_PREROLL+1
+    bcc .pre
+    bne .pre_fill
+    lda awritten
+    cmp H_PREROLL
+    bcc .pre
+.pre_fill:
+    jsr attic_pages
+    beq .pre_done
+    jsr ring_free
+    cmp #2
+    bcs .pre
+.pre_done:
 !if BENCH {
     lda #0
     sta b_ptr
@@ -1724,14 +1992,9 @@ play:
     sta cstart+1
     bcc +
     inw cstart+2
-+   lda file_left           ; more to read: wake the reader
-    ora file_left+1
-    ora file_left+2
-    ora file_left+3
-    beq +
-    lda #$80
++   lda #$80                ; room in the ring: wake the reader
     sta sd_act
-+   jmp .chunk
+    jmp .chunk
 
 ; --- wait until the last decoded frame is on the screen
 wait_flip:
@@ -2589,8 +2852,9 @@ checksum:
 ; =============================================================================
 !if BENCH {
 !zone bench
-dma_speed:                  ; raster lines for a 64000-byte fill and copy -> dmaspd
--   lda $d012               ; start at line 0
+dma_speed:                  ; raster line after a 64000-byte fill and copy -> dmaspd
+-   lda $d012               ; started at line 100 (an R6 in NTSC has no lines 0-7)
+    cmp #100
     bne -
     lda $d011
     bmi -
@@ -2599,6 +2863,7 @@ dma_speed:                  ; raster lines for a 64000-byte fill and copy -> dma
     sta dmaspd
     stx dmaspd+1
 -   lda $d012
+    cmp #100
     bne -
     lda $d011
     bmi -
@@ -2720,7 +2985,128 @@ dma_speed:                  ; raster lines for a 64000-byte fill and copy -> dma
     +TICKS
     sta dmaspd+14
     stx dmaspd+15
+    ; 64000 bytes attic buffer -> frame buffer A, in CIA ticks
+    lda #0
+    sta JOBS+JT_PUMP+J_SRC
+    sta JOBS+JT_PUMP+J_SRC+1
+    sta JOBS+JT_PUMP+J_SRC+2
+    sta JOBS+JT_PUMP+J_DST
+    sta JOBS+JT_PUMP+J_DST+1
+    lda #ATTIC_MB
+    sta JOBS+JT_PUMP+J_SRCMB
+    lda #FB_A
+    sta JOBS+JT_PUMP+J_DST+2
+    lda #<64000
+    sta JOBS+JT_PUMP+J_CNT
+    lda #>64000
+    sta JOBS+JT_PUMP+J_CNT+1
+    ldy #JT_PUMP
+    jsr .probe1
+    sta aspd
+    stx aspd+1
+    ; 64000 bytes frame buffer A -> attic buffer, in CIA ticks
+    lda #$00
+    sta JOBS+JT_PUMP+J_SRCMB
+    lda #ATTIC_MB
+    sta JOBS+JT_PUMP+J_DSTMB
+    lda #0
+    sta JOBS+JT_PUMP+J_SRC
+    sta JOBS+JT_PUMP+J_SRC+1
+    sta JOBS+JT_PUMP+J_DST
+    sta JOBS+JT_PUMP+J_DST+1
+    sta JOBS+JT_PUMP+J_DST+2
+    lda #FB_A
+    sta JOBS+JT_PUMP+J_SRC+2
+    lda #<64000
+    sta JOBS+JT_PUMP+J_CNT
+    lda #>64000
+    sta JOBS+JT_PUMP+J_CNT+1
+    ldy #JT_PUMP
+    jsr .probe1
+    sta PROBES
+    stx PROBES+1
+    lda #ATTIC_MB           ; the pump's template again
+    sta JOBS+JT_PUMP+J_SRCMB
+    lda #$00
+    sta JOBS+JT_PUMP+J_DSTMB
+    ; CIA ticks for 125 sector copies SD buffer -> attic (JT_SDA), -> ring (JT_SD),
+    ; and for 32 pump jobs of 2 KB attic -> ring
+    lda #0
+    sta JOBS+JT_SDA+J_DST+1
+    sta JOBS+JT_SDA+J_DST+2
+    sta JOBS+JT_SD+J_DST
+    sta JOBS+JT_SD+J_DST+1
+    lda #RING_BANK
+    sta JOBS+JT_SD+J_DST+2
+    ldy #JT_SDA
+    jsr .probe125
+    sta PROBES+2
+    stx PROBES+3
+    ldy #JT_SD
+    jsr .probe125
+    sta PROBES+4
+    stx PROBES+5
+    lda #0
+    sta JOBS+JT_PUMP+J_SRC
+    sta JOBS+JT_PUMP+J_SRC+1
+    sta JOBS+JT_PUMP+J_SRC+2
+    sta JOBS+JT_PUMP+J_DST
+    sta JOBS+JT_PUMP+J_DST+1
+    sta JOBS+JT_PUMP+J_CNT
+    lda #8
+    sta JOBS+JT_PUMP+J_CNT+1
+    lda #RING_BANK
+    sta JOBS+JT_PUMP+J_DST+2
+    lda #ATTIC_MB
+    sta JOBS+JT_PUMP+J_SRCMB
+    +TICKS
+    sta tmp
+    stx tmp+1
+    ldy #32
+-   lda #JT_PUMP
+    sta $d705
+    dey
+    bne -
+    +TICKS
+    sec
+    eor #$ff                ; tmp - now (the timer counts down)
+    sec
+    adc tmp
+    sta PROBES+6
+    txa
+    eor #$ff
+    adc tmp+1
+    sta PROBES+7
     jmp clear_buffers       ; the stream assumes both buffers start at zero
+
+.probe1:                    ; A/X = CIA ticks for one job of template Y
+    sty .pj+1
+    ldy #1
+    bra +
+.probe125:                  ; A/X = CIA ticks for 125 jobs of template Y
+    sty .pj+1
+    ldy #125
++   phy
+    +TICKS
+    sta tmp
+    stx tmp+1
+    ply
+.pj:
+-   lda #0
+    sta $d705
+    dey
+    bne -
+    +TICKS
+    eor #$ff
+    sec
+    adc tmp
+    pha
+    txa
+    eor #$ff
+    adc tmp+1
+    tax
+    pla
+    rts
 
 bench_start:                ; first chunk of a frame after its buffer is free
     lda in_frame
@@ -2731,7 +3117,7 @@ bench_start:                ; first chunk of a frame after its buffer is free
     stx b_rec+1             ; counter during the vertical blank)
 +   rts
 
-raster:                     ; A/X = VIC-II raster line (0-311)
+raster:                     ; A/X = VIC-II raster line (PAL 0-311; NTSC on an R6 about 8-262)
     ldx #0
     lda $d011
     bpl +
@@ -2755,6 +3141,11 @@ bench_record:
     sta b_rec+8
     lda stalls+1
     sta b_rec+9
+    jsr attic_pages
+    lda apg
+    sta b_rec+14
+    lda apg+1
+    sta b_rec+15
     ldx #JT_ATTIC
     lda b_ptr
     sta JOBS+J_DST,x
@@ -3125,3 +3516,13 @@ end_of_code:
     !byte 0
     !word 0
     +JOB $00, $00, $06, $03, $00, $0000, $00      ; JT_CLR
+    !byte $0b, $80, $ff, $81, ATTIC_MB, $86, 0, $06, $00   ; JT_SDA: $FFD6E00 -> attic
+    !byte $00
+    !word 512
+    !word $6e00
+    !byte $0d
+    !word 0
+    !byte 0
+    !byte 0
+    !word 0
+    +JOB ATTIC_MB, $00, $06, $00, $00, $0000, $00 ; JT_PUMP: attic -> ring

@@ -10,6 +10,7 @@ from the SD card as `.JGL` files. The codec reproduces the indexed frames exactl
 | `jgl/` | encoder (FFmpeg in, quantiser, frame coder, container, playback model, reference decoder) |
 | `player/juggle65.asm` | the MEGA65 player (ACME 0.97) |
 | `tools/xemu_run.py` | runs the player in Xemu: verify, benchmark, screenshots, emulated SD card speed |
+| `tools/hw_run.py` | runs a player build on a real MEGA65 over the serial monitor and collects its results |
 | `tools/synth.py` | synthetic streams for decoder microbenchmarks |
 | `tests/` | codec round-trip tests, a test SID tune |
 | `DESIGN.md` | format specification, design decisions, measurements |
@@ -25,8 +26,9 @@ python3 juggle65.py encode movie.mp4 -o MOVIE.JGL --fps 25 --player
 
 This writes `MOVIE.JGL` and a player `MOVIE.PRG` that opens that file. The
 encoder decodes the result again and stops with an error if any frame
-differs. It also prints the SD rate the stream needs to play without a
-stall.
+differs. It also prints how long the player buffers before the first frame,
+whether the playback model expects any stalls at the chosen SD rate, and the
+lowest SD rate that plays without one.
 
 Options that matter:
 
@@ -37,8 +39,10 @@ Options that matter:
 | `--audio-rate`, `--audio-bits`, `--stereo` | 22050, 16, mono | the rate is moved to the nearest one the audio DMA can play exactly (22050 becomes 22018 Hz) |
 | `--no-audio` | | |
 | `--sid FILE.sid [--sid-song N]` | | play a PSID tune (50/60 Hz) during the video; with or without PCM sound |
-| `--sd-rate` | 2.0 | MB/s the stream must fit; rate control keeps it under that |
+| `--sd-rate` | 0.66 | MB/s the stream must fit; rate control keeps it under that. An R6 delivers 0.69–0.77 MB/s during playback with the current core |
+| `--preroll` | 3 | the most seconds the player may buffer before the first frame |
 | `--stabilise`, `--pixel-stabilise` | 6, 2 | how much colour error is accepted to keep a tile or pixel unchanged from the previous frame. 0 = plain quantisation |
+| `--stabilise-max` | 3 | a tile is kept only if no pixel in it is more than this many times `--stabilise` off (stops small moving details from leaving trails) |
 | `--dither` | 8 | ordered dither strength, 0 = none |
 | `--palette` | scene | one 256-colour palette per scene, or `global` |
 | `--checksums` | off | per-frame checksums, for the verifying player |
@@ -61,6 +65,11 @@ buffer), so press reset when you are done. Any key stops playback. It loops
 the video otherwise. Fragmented files are fine (up to 255 runs). It
 switches the display to PAL for 25/50 fps streams and to NTSC for 30/60.
 
+The card is slower than most streams at 50 or 60 fps, so the player
+buffers: a 128 KB ring in chip RAM, and behind it up to 7 MB of attic RAM
+(`$8100000-$87FFFFF`). Before the first frame it reads the amount the
+encoder wrote into the header (at most `--preroll` seconds' worth).
+
 Player builds:
 
 ```bash
@@ -78,7 +87,7 @@ goes, and prints the card's speed. Use it on any large file named
 
 ```bash
 python3 tools/xemu_run.py MOVIE.JGL --build verify          # every frame's checksum on the MEGA65 side
-python3 tools/xemu_run.py MOVIE.JGL --build bench --throttle 2.0 --shots 4
+python3 tools/xemu_run.py MOVIE.JGL --build bench --throttle 0.742 --shots 4
 python3 tools/xemu_run.py MOVIE.JGL --build sdbench
 python3 -m unittest discover -s tests
 ```

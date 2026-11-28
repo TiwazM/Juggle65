@@ -100,9 +100,12 @@ class Quantizer:
         d = (rgb.astype(np.float32) * CW) - self.palw[idx]
         return (d * d).sum(-1)
 
-    def stabilise(self, rgb, new, prev, tile_t, pix_t):
-        """Keep the previous index per 8x8 tile / per pixel where the extra
-        squared error is within tile_t^2 / pix_t^2."""
+    def stabilise(self, rgb, new, prev, tile_t, pix_t, tile_max=None):
+        """Keep the previous index per pixel where the extra squared error is
+        within pix_t^2, and per 8x8 tile where the tile's mean extra squared
+        error is within tile_t^2 and no pixel's is above tile_max^2.  Without
+        the cap a small thing moving through a tile hardly moves the mean and
+        stays behind as a ghost."""
         if prev is None or (tile_t <= 0 and pix_t <= 0):
             return new
         e_new = self.err(rgb, new)
@@ -112,9 +115,10 @@ class Quantizer:
             keep = e_old <= e_new + pix_t * pix_t
             out[keep] = prev[keep]
         if tile_t > 0:
-            tn = e_new.reshape(25, 8, 40, 8).mean(axis=(1, 3))
-            to = e_old.reshape(25, 8, 40, 8).mean(axis=(1, 3))
-            keep_t = to <= tn + tile_t * tile_t
+            extra = (e_old - e_new).reshape(25, 8, 40, 8)
+            keep_t = extra.mean(axis=(1, 3)) <= tile_t * tile_t
+            if tile_max is not None:
+                keep_t &= extra.max(axis=(1, 3)) <= tile_max * tile_max
             km = np.repeat(np.repeat(keep_t, 8, 0), 8, 1)
             out[km] = prev[km]
         return out

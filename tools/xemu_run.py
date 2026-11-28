@@ -241,11 +241,15 @@ def main():
             cia_hz = 1022727 if ntsc else 984375
             bench = []
             for i in range(n):
-                t0, t1, vbl, shown, stalls, secs, waits, _ = struct.unpack_from("<HHHHHHHH", recs, 16 * i)
+                t0, t1, vbl, shown, stalls, secs, waits, apg = struct.unpack_from("<HHHHHHHH", recs, 16 * i)
                 bench.append({"decode_ms": ((t0 - t1) & 0xFFFF) / cia_hz * 1000, "ready_vbl": vbl,
                               "shown": shown, "stalls": stalls, "sectors": secs,
-                              "data_wait_polls": waits})
+                              "data_wait_polls": waits, "attic_kb": apg // 4})
             res["bench"] = bench
+            pr = x.mem(0x5EF0, 8)
+            res["probes"] = {"attic_read_64000_ticks": u16(b, 0xFE), "attic_write_64000_ticks": u16(pr, 0),
+                             "sd_to_attic_125_ticks": u16(pr, 2), "sd_to_ring_125_ticks": u16(pr, 4),
+                             "pump_32x2k_ticks": u16(pr, 6)}
             d = [b["decode_ms"] for b in bench[2:]]
             res["decode_ms_mean"] = sum(d) / len(d)
             res["decode_ms_max"] = max(d)

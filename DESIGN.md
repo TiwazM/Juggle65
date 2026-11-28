@@ -46,13 +46,18 @@ These facts come from the MEGA65 user guide and the mega65-core VHDL (`viciv.vhd
   looping over `[base, top)`, with only the low 16 bits of the address compared.
 * **Memory.** There is 384 KB of chip RAM. Banks 2–3 (the C65 ROM image) become RAM
   after Hyppo's ROM write-enable call. Attic RAM (HyperRAM) is 8 MB but slow: a DMA
-  copy out of it costs about 16.5 cycles a byte, over 8× chip RAM. It would cost more
-  CPU than it saves, so the design does not use it.
+  copy out of it costs about 16.5 cycles a byte, over 8× chip RAM. Decoding from it
+  would cost more than it saves, so the decoder never reads it. It serves only as a
+  second buffer level behind the ring (below), because the card is slower than most
+  50/60 fps streams.
 
 ## Architecture
 
 ```
 SD card ──SPI 20 MHz──> sector buffer ──DMA 512 B──> 128 KB stream ring (banks 2-3)
+                              │                          ▲
+                              └─DMA 512 B─> 7 MB attic ──┘ pump (DMA, when the
+                                            buffer          player has time)
                                                          │
                          CPU parses op headers ──────────┤
                                                          ▼
@@ -87,7 +92,10 @@ switches the display to NTSC. 25 and 50 fps are encoded for PAL.
 
 **Lossy step separate from the codec.** The quantiser (per-scene k-means palette,
 ordered dither, temporal stabilisation) is the only lossy part. Stabilisation keeps an
-8×8 tile or a pixel from the previous frame when that costs little colour error. Kept
+8×8 tile or a pixel from the previous frame when that costs little colour error: for a
+tile, when the mean extra error is small *and* no pixel in it is far off
+(`--stabilise-max`; without that cap a small object moving across a still tile was left
+behind, which showed as ghosting on the R6). Kept
 bytes are almost free to decode (SKIP/PREV), so this is the rate-control knob: if a
 frame would overflow the playback model's buffer at the chosen SD rate, the encoder
 re-quantises it with stronger stabilisation. Whatever indexed frames come out, the
@@ -109,7 +117,7 @@ stream starts at byte 512.
 | `$12` | 4 | audio DMA frequency register value (24 bit) |
 | `$16` | 1 | audio lead, in frames |
 | `$17` | 4 | stream length in bytes |
-| `$1B` | 4 | preroll bytes |
+| `$1B` | 4 | preroll: bytes the player reads before the first frame |
 | `$1F` | 2 | largest chunk body |
 | `$21` | 2+2+2+1+1+2 | SID load, init, play address, song, speed (0 = 50 Hz, 1 = 60 Hz), length |
 | `$2B` | 24 | title |
@@ -154,10 +162,20 @@ of every op kind at every position: SKIP, PREV, FILL, the best 3 MOVE offsets fr
 search over vertical and 8-pixel horizontal shifts, and the best 3 SELF offsets. A
 greedy parse then picks the op with the best saving in `bytes + λ·cycles`. Literal runs
 broken by short skips are merged into MASK ops where that is cheaper, and λ is raised
-until the frame fits its decode budget. Rate control uses a leaky bucket of the ring's
-fill level at the chosen SD rate. `jgl/sim.py` then replays the stream against the
-player's timing (ring, SD rate, decode cost per chunk, vblank-aligned flips) and reports
-stalls and the lowest SD rate that plays without one. Finally `jgl/refdec.py`, which
+until the frame fits its decode budget; that budget includes the pump's cost for the
+frame's bytes (`CYC_ATTIC`, 20.5 cycles a byte). Rate control uses a leaky bucket of the
+whole buffer (ring and attic, 7.1 MB) at the chosen SD rate, starting at the preroll
+amount (`--preroll`, 3 s of card data by default). Counting bytes is not enough: with
+megabytes waiting in the attic a run of 23 KB frames at 50 fps still stalled on the R6,
+because every byte then costs 16.5 cycles of pump on top of decoding. So each candidate
+frame is also run through the playback model (`sim.Model`, fed one chunk at a time): it
+must be ready at least 10% of a frame early and leave 32 KB in the chip ring, or the
+next stabilisation level is tried. `jgl/sim.py` then replays the whole stream against
+the player's timing (ring and attic, SD rate, decode cost per chunk, the pump's limits,
+vblank-aligned flips), picks the shortest preroll without a stall for the header, and
+reports any stalls that remain and the lowest SD rate that plays without one. More
+preroll is not always better (the attic stays in use longer), so that search scans
+upwards and tries the preroll rate control planned for before anything longer. Finally `jgl/refdec.py`, which
 implements the player's exact semantics, decodes the file and every frame is compared
 with the quantiser's output.
 
@@ -176,8 +194,19 @@ with the quantiser's output.
   channels 0 and 2 get their rings (24 KB each) in bank 1.
 * **Streaming.** A sector read is issued and decoding continues. Whenever the decoder
   polls (each op, each 1 KB DMA piece, every wait loop) and the controller is idle, one
-  DMA job copies the sector into the ring and the next read is issued, as long as the
-  ring has room. Chunks are decoded only once wholly in the ring and released when done.
+  DMA job copies the finished sector out and the next read is issued at once. The sector
+  goes straight into the ring when the attic buffer is empty and the ring has room,
+  otherwise to the attic (`$8100000-$87FFFFF`, 7 MB, used as a ring at the stream offset
+  modulo 7 MB). Chunks are decoded only once wholly in the ring and released when done.
+* **The pump** copies the attic's oldest data back into the ring by DMA. Attic reads cost
+  about 16.5 cycles a byte, so it runs where the time is free: in the wait loops (for the
+  next vblank or for data) whenever the ring has room, in 1 KB steps; while a sector read
+  is in flight only in 512-byte steps within 4 raster lines of the read being issued, so
+  a finished sector never waits long for its copy; and during decoding only when the ring
+  is less than half full. Everything is 512-byte aligned, so attic addresses are a 64 KB
+  block index plus the offset's bits 8–15.
+* **Preroll.** Before the first frame the player reads the header's preroll byte count
+  (or until the file is read), then pumps until the ring is full.
 * **Frame handling.** The VIDEO, PALETTE and FRAME chunks of frame N wait until frame N−1
   is on screen (the back buffer is then free). FRAME marks the frame ready and the raster
   interrupt flips the screen map and the palette bank. Audio chunks are written ahead
@@ -238,6 +267,46 @@ encoded with default settings.
 | 59.94 fps, 15 s | | 899 / 0 | |
 | 25 fps, 10 s | 250 / 0 | 250 / 0 | |
 
+## On a MEGA65 R6
+
+Run with `tools/hw_run.py` (the MegaGus 1.2 core, a standard SDHC card, clips in the
+card's `JUGGLE65` folder).
+
+* Every frame's checksum matched at 25, 50 and 59.94 fps and with a SID tune; the NTSC
+  switch works; decode times are within about 5% of Xemu's.
+* **The card reads 0.742 MB/s** (`SDBENCH`): single-sector reads (CMD17) over SPI at
+  about 20 MHz, the only kind the current core does. During playback it delivered
+  0.77 MB/s in light stretches and 0.695 MB/s in heavy ones, where finished sectors
+  wait for a decode or pump step to end.
+* **DMA costs measured on the machine** (CIA ticks around 64 KB copies): attic → chip
+  16.5 cycles a byte, chip → attic 10.0, SD buffer → attic 3,100 cycles a sector,
+  SD buffer → chip 1,570. The model's `CYC_ATTIC` (20.5) is 16.5 plus the difference.
+* **The 62 s 50 fps clip**, 3,085 frames over 3,318 vblanks or more:
+
+| player | stalled vblanks |
+|---|---|
+| chip ring only (128 KB) | 483 (model: 475) |
+| attic buffer, pump in 512-byte steps in the first 4 lines of a read | 91, all while 3–5 MB waited in the attic |
+| pump in 256-byte steps through the first 6 lines | 28 (model: 20) |
+| same player, clip re-encoded with per-frame model checks for 0.66 MB/s | 6 |
+| decoder polls kept cheap (same clip) | 3, while the ring ran dry in one heavy stretch |
+| re-encoded with the model's pump factor fitted to that run (1.6) | **0** (also through a full pass of the normal player) |
+
+  The second row is why the pump now works in 256-byte steps through the first 6 of
+  the ~9 raster lines a read takes, and why rate control runs the model per frame.
+  The 15 s 59.94 fps clip, encoded the same way, stalled on 7 of 929 vblanks: frames that
+  took 16.8–17.3 ms, where the model said 13–15.6. The attic version had made every
+  decoder poll during a read work out the ring level and the lines since the read
+  started (about 150 cycles, against 575 for a typical op), so now that is decided once
+  per read. With that, the 60 fps clip played with no stall (worst frame 14.6 ms), and
+  the 50 fps clip's last 3 stalls fit a pump that moves 1.6 bytes per card byte while a
+  read is in flight rather than 2, so the model now uses 1.6 (`KW`, `KD`). Encoding with
+  it costs no measurable rate (646 KB/s either way), and that encode played with no stall,
+  no frame waiting for data and the slowest frame at 16.7 ms of its 20.
+* **NTSC on an R6 has no raster lines 0–7**: the VIC-II counter runs from about 8 to 262.
+  A wait for line 0 hangs (the bench build's DMA probe did); the player waits for line
+  100 instead.
+
 ## Xemu notes (found while measuring)
 
 * Xemu's own SD reads are instant, so card speeds have to be emulated (`THROTTLE`).
@@ -255,8 +324,9 @@ encoded with default settings.
 
 ## Limits, and what to check on a real MEGA65
 
-* Real card throughput with this access pattern: run the `SDBENCH` build. Streams are
-  encoded for 2.0 MB/s by default (`--sd-rate`); a slower card needs a lower setting.
+* Card speed: streams are encoded for 0.66 MB/s by default (`--sd-rate`), a little under
+  the 0.69–0.77 MB/s an R6 delivers during playback with the current core. Run the `SDBENCH` build to measure a card; a
+  core with faster SD access would let `--sd-rate` go up.
 * PAL/NTSC switching through `$D06F`, and the timing on non-standard cores (for
   example a 720p HDMI build).
 * Sound has only been checked as data in Xemu: ring contents and register set-up.

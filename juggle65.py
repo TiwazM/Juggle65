@@ -20,10 +20,12 @@ def cmd_encode(a):
     from jgl.encoder import Options, encode
     o = Options(fps=a.fps, scale=a.scale, par=a.par, start=a.start, duration=a.duration,
                 palette=a.palette, scene_threshold=a.scene_threshold, dither=a.dither,
-                tile_t=a.stabilise, pix_t=a.pixel_stabilise, audio=not a.no_audio,
+                tile_t=a.stabilise, pix_t=a.pixel_stabilise, tile_max=a.stabilise_max,
+                audio=not a.no_audio,
                 audio_rate=a.audio_rate, audio_channels=2 if a.stereo else 1,
                 audio_bits=a.audio_bits, sid=a.sid, sid_song=a.sid_song,
                 sd_rate=a.sd_rate * 1e6, rate_control=not a.no_rate_control,
+                preroll_s=a.preroll,
                 checksums=a.checksums, display=a.display, title=a.title or "",
                 quiet=a.quiet)
     out = a.output or os.path.splitext(os.path.basename(a.input))[0][:8].upper() + ".JGL"
@@ -101,13 +103,18 @@ def main():
     e.add_argument("--dither", type=float, default=8.0, help="ordered dither strength, 0 = off")
     e.add_argument("--stabilise", type=float, default=6.0, help="tile stabilisation threshold")
     e.add_argument("--pixel-stabilise", type=float, default=2.0)
+    e.add_argument("--stabilise-max", type=float, default=3.0,
+                   help="a tile is kept only if no pixel gets worse than this times --stabilise (0 = no cap)")
     e.add_argument("--no-audio", action="store_true")
     e.add_argument("--audio-rate", type=int, default=22050)
     e.add_argument("--audio-bits", type=int, default=16, choices=[8, 16])
     e.add_argument("--stereo", action="store_true")
     e.add_argument("--sid", help="PSID tune to play during the video")
     e.add_argument("--sid-song", type=int)
-    e.add_argument("--sd-rate", type=float, default=2.0, help="assumed SD throughput, MB/s")
+    e.add_argument("--sd-rate", type=float, default=0.66,
+                   help="SD card read speed to fit, MB/s (an R6 delivers 0.69-0.77 during playback)")
+    e.add_argument("--preroll", type=float, default=3.0,
+                   help="longest buffering before playback starts, seconds")
     e.add_argument("--no-rate-control", action="store_true")
     e.add_argument("--checksums", action="store_true", help="per-frame checksums for verify players")
     e.add_argument("--display", default="auto", choices=["auto", "pal", "ntsc", "any"])

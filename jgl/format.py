@@ -8,7 +8,10 @@ File layout
 
 The player reads the file with raw SD sector reads into a 128 KB ring in
 chip RAM ($20000-$3FFFF).  Stream offset s (file offset s+512) lands at ring
-address RING_BASE + (s mod RING_SIZE).
+address RING_BASE + (s mod RING_SIZE).  When the ring is full, sectors wait in
+a 7 MB buffer in attic RAM (ATTIC_BASE + s mod ATTIC_SIZE) and move into the
+ring as it frees up.  The header's preroll is how many stream bytes the player
+reads before the first frame.
 
 Chunk = type (1 byte) + body length (2 bytes LE) + body.
 
@@ -27,6 +30,9 @@ STRIP = 8 * H                   # 1600 bytes per 8-pixel column strip
 # --- chip RAM layout used by the player (keep in sync with player/juggle65.asm)
 RING_BASE = 0x20000
 RING_SIZE = 0x20000             # 128 KB stream ring in banks 2-3
+ATTIC_BASE = 0x8100000          # attic RAM stream buffer (bench records at $8000000)
+ATTIC_SIZE = 0x700000           # 7 MB
+BUFFER_SIZE = RING_SIZE + ATTIC_SIZE   # how far reading can run ahead of decoding
 FB_A = 0x40000
 FB_B = 0x50000
 AUDIO_RING_BYTES = 0x6000       # per channel, 24 KB (bank 1)

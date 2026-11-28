@@ -37,6 +37,8 @@ OP_CYC = {OP_SKIP: 125, OP_FILL: 295, OP_PREV: 295, OP_MOVE: 354, OP_SELF: 354,
 CYC_PIECE = 120       # each further 1 KB piece of a long DMA op
 CYC_CHUNK = 400       # per chunk (header, availability check, release)
 CYC_SECTOR = 1900     # SD sector: DMA 512 bytes out of the buffer (~1600), bookkeeping, next read
+CYC_ATTIC = 20.5      # extra per byte through the attic buffer: SD -> attic ~3.4 more than -> ring,
+                      # attic -> ring ~16.5 (attic RAM reads wait ~14.5 cycles a byte)
 DMA_PIECE = 1024
 
 

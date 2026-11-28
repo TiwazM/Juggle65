@@ -9,12 +9,15 @@ from fractions import Fraction
 import numpy as np
 
 from . import codec, media, quantize, sim
-from .format import (FB_SIZE, SECTOR, RING_SIZE, CHUNK_MAX, AUDIO_RING_BYTES, CPU_HZ,
+from .format import (FB_SIZE, SECTOR, RING_SIZE, BUFFER_SIZE, CHUNK_MAX, AUDIO_RING_BYTES, CPU_HZ,
                      CH_VIDEO, CH_AUDIO, CH_PALETTE, CH_FRAME, CH_SID, CH_END,
                      F_AUDIO, F_STEREO, F_AUDIO16, F_SID, F_CHECKSUM, F_NTSC, F_PAL,
                      to_linear, checksum, palette_regs, pick_audio_rate, frame_clock, pack_header,
                      frame_start_sample)
 
+
+LEAD_MIN = 0.1           # rate control: a frame is ready at least this part of a period early
+RING_LOW = 0x8000        # ... with at least this much left in the chip ring
 
 @dataclass
 class Options:
@@ -27,6 +30,7 @@ class Options:
     scene_threshold: float = 0.45
     dither: float = 8.0
     tile_t: float = 6.0             # temporal stabilisation (RGB units)
+    tile_max: float = 3.0           # ... and no kept pixel worse than this times tile_t
     pix_t: float = 2.0
     audio: bool = True
     audio_rate: int = 22050
@@ -35,8 +39,9 @@ class Options:
     audio_lead_s: float = 0.25
     sid: str = None
     sid_song: int = None
-    sd_rate: float = 2_000_000
+    sd_rate: float = 660_000        # measured on an R6: 0.74 MB/s (single-sector SPI reads)
     rate_control: bool = True
+    preroll_s: float = 3.0          # longest wait before the first frame
     checksums: bool = False
     display: str = "auto"           # auto | pal | ntsc | any
     title: str = ""
@@ -181,14 +186,47 @@ def encode(path, out_path, o: Options):
     stats_bytes = []
     stats_cycles = []
     op_tot = {}
-    level = float(RING_SIZE)
+    # rate control: a leaky bucket of how far reading is ahead of decoding.
+    # Playback starts after up to preroll_s seconds of reading; the chip ring
+    # plus the attic buffer cap how far ahead it can get.
+    pre_max = max(float(RING_SIZE), o.preroll_s * o.sd_rate)
+    level = min(pre_max, float(BUFFER_SIZE))
     per_frame_in = o.sd_rate / float(fps)
     period_cyc = CPU_HZ / float(fps)
-    sd_cyc = per_frame_in / SECTOR * codec.CYC_SECTOR
+    sd_cyc = per_frame_in / SECTOR * codec.CYC_SECTOR + per_frame_in * codec.CYC_ATTIC
     budget = 0.85 * period_cyc - sd_cyc
     margin = 2 * CHUNK_MAX
     t_levels = [o.tile_t * m for m in (1, 2, 4, 8, 16, 1e6)] if o.tile_t > 0 else [0]
     rc_hits = 0
+    # ... and the playback model itself, frame by frame: a frame must leave
+    # LEAD_MIN of its period to spare and RING_LOW bytes in the chip ring, so
+    # that the pump (attic RAM reads are slow) keeps up through heavy stretches
+    model = sim.Model(o.sd_rate, fps, vb)
+    model.preroll(int(min(pre_max, BUFFER_SIZE)) // SECTOR * SECTOR)
+    fed = 0
+
+    def feed_model():
+        nonlocal fed
+        for c in chunks[fed:]:
+            model.feed(c)
+        fed = len(chunks)
+
+    def try_frame(n, abody, new_pal, bodies, cycles):
+        m = model.copy()
+        for c in chunks[fed:]:
+            m.feed(c)
+        p = len(stream)
+        parts = ([(CH_AUDIO, len(abody), 200 + len(abody) * 2)] if abody else []) + \
+                ([(CH_PALETTE, 768, 2500)] if new_pal else [])
+        tot = sum(len(b) for b in bodies) or 1
+        parts += [(CH_VIDEO, len(b), int(cycles * len(b) / tot)) for b in bodies]
+        parts.append((CH_FRAME, 8 if o.checksums else 0, 40))
+        for kind, blen, cyc in parts:
+            m.feed(sim.Chunk(p, p + 3 + blen, kind, n, cyc))
+            p += 3 + blen
+        return m.lead is None or (not m.late and m.lead >= LEAD_MIN * period_cyc
+                                  and m.ring_level() >= RING_LOW)
+
     last_log = time.time()
     for n, rgb in enumerate(media.video_frames(path, fps, info, o.scale, o.par, o.start, o.duration)):
         if n >= nframes:
@@ -199,14 +237,15 @@ def encode(path, out_path, o: Options):
             q = quantize.Quantizer(palettes[sc], o.dither)
             q_scene = sc
         fresh = q.map(rgb)
-        level = min(float(RING_SIZE), level + per_frame_in)
+        level = min(float(BUFFER_SIZE), level + per_frame_in)
         B, F = bufs[n & 1], bufs[(n + 1) & 1]
         abody = audio_body(fsample(n + lead), fsample(n + lead + 1)) if aud is not None else b""
         fixed = (3 + len(abody) if abody else 0) + (3 + 768 if new_pal else 0) + 3 + (8 if o.checksums else 0)
         tries = t_levels if (o.rate_control and not new_pal) else t_levels[:1]
         lam = o.lam
         for ti, tt in enumerate(tries):
-            idx = q.stabilise(rgb, fresh, prev_idx, tt, o.pix_t if ti == 0 else o.pix_t * (ti + 1))
+            idx = q.stabilise(rgb, fresh, prev_idx, tt, o.pix_t if ti == 0 else o.pix_t * (ti + 1),
+                              tt * o.tile_max if o.tile_max else None)
             T = to_linear(idx)
             prm = codec.EncParams(lam=lam)
             ops, st = codec.encode_frame(T, B, F, prm)
@@ -215,7 +254,9 @@ def encode(path, out_path, o: Options):
                 ops, st = codec.encode_frame(T, B, F, codec.EncParams(lam=lam))
             bodies = codec.ops_to_chunks(codec.finalize_masks(ops, B), CHUNK_MAX)
             size = fixed + sum(3 + len(b) for b in bodies)
-            if size <= level - margin or ti == len(tries) - 1:
+            if ti == len(tries) - 1:
+                break
+            if size <= level - margin and (len(tries) == 1 or try_frame(n, abody, new_pal, bodies, st.cycles)):
                 break
         if ti:
             rc_hits += 1
@@ -232,6 +273,7 @@ def encode(path, out_path, o: Options):
         sums.append((s1, s2))
         put(CH_FRAME, (s1.to_bytes(4, "little") + s2.to_bytes(4, "little")) if o.checksums else b"",
             n, 40)               # the normal player skips the checksum
+        feed_model()
         bufs[n & 1] = T
         prev_idx = idx
         hashes.append(hashlib.md5(T.tobytes()).digest())
@@ -245,11 +287,16 @@ def encode(path, out_path, o: Options):
     nframes = len(hashes)
     put(CH_END, b"", nframes)
 
+    # preroll: the fewest bytes to read before the first frame with no stall
+    total = len(stream)
+    preroll = sim.min_preroll(chunks, o.sd_rate, fps, vb, total, upto=int(min(pre_max, BUFFER_SIZE)))
+    if preroll is None:
+        preroll = int(min(total, pre_max)) // SECTOR * SECTOR or min(total, RING_SIZE)
     clk = frame_clock(fps.numerator, fps.denominator)
     hdr = pack_header(
         flags=flags, fps_num=fps.numerator, fps_den=fps.denominator, frames=nframes,
         audio_rate=rate, audio_freq=freq_reg,
-        audio_lead=lead, stream_len=len(stream), preroll=min(len(stream), RING_SIZE),
+        audio_lead=lead, stream_len=len(stream), preroll=preroll,
         chunk_max=CHUNK_MAX,
         sid_load=sid.load if sid else 0, sid_init=sid.init if sid else 0,
         sid_play=sid.play if sid else 0, sid_song=sid.start_song if sid else 0,
@@ -274,8 +321,8 @@ def encode(path, out_path, o: Options):
     if ok != nframes:
         raise SystemExit(f"VERIFY FAILED: decoded {ok} of {nframes} frames")
 
-    r = sim.simulate(chunks, o.sd_rate, fps, vb)
-    mr = sim.min_rate(chunks, fps, vb)
+    r = sim.simulate(chunks, o.sd_rate, fps, vb, preroll=preroll)
+    mr = sim.min_rate(chunks, fps, vb, preroll=preroll)
     import pickle
     with open(out_path + ".chunks", "wb") as f:
         pickle.dump({"chunks": chunks, "fps": fps, "vb": vb}, f)
@@ -299,7 +346,7 @@ def encode(path, out_path, o: Options):
            f"{report['peak_frame'] / 1024:.1f} KB, decode max "
            f"{report['max_decode_cycles'] / period_cyc * 100:.0f}% of a frame")
     log(o, f"  verified: all {nframes} frames decode bit-exactly")
-    log(o, f"  at {o.sd_rate / 1e6:.2f} MB/s: {len(r.stalls)} stall(s), "
-           f"{r.stall_s * 1000:.0f} ms; lowest SD rate without stalls: "
-           f"{(mr or 0) / 1e6:.2f} MB/s; rate control touched {rc_hits} frames")
+    log(o, f"  at {o.sd_rate / 1e6:.2f} MB/s: {r.preroll_s:.1f} s of buffering, then "
+           f"{len(r.stalls)} stall(s), {r.stall_s * 1000:.0f} ms; lowest SD rate "
+           f"without stalls: {(mr or 0) / 1e6:.2f} MB/s; rate control touched {rc_hits} frames")
     return report
