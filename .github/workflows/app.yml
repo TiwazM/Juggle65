@@ -127,6 +127,8 @@ jobs:
           "$CLI" wav CLIP.JGL -o clip.wav
           "$CLI" encode clip.avi -o ADPCM.JGL --audio-bits 5 --stereo
           "$CLI" wav ADPCM.JGL -o adpcm.wav
+          "$CLI" encode clip.avi -o CB.JGL --codec cinema --checksums --d81
+          "$CLI" verify CB.JGL
           "$CLI" encode clip.avi -o SLOW.JGL --fps 16.67 --no-audio
           ls -la
 

@@ -112,7 +112,7 @@ frame would overflow the playback model's buffer at the chosen SD rate, the enco
 re-quantises it with stronger stabilisation. Whatever indexed frames come out, the
 codec reproduces them exactly, and the encoder proves it by decoding its own output.
 
-## File format (versions 1 and 2)
+## File format (versions 1 to 3)
 
 Files have the extension `.JGL`. Sector 0 is the header (all little-endian); the chunk
 stream starts at byte 512.
@@ -120,7 +120,7 @@ stream starts at byte 512.
 | offset | size | field |
 |---|---|---|
 | `$00` | 4 | `"JUGL"` |
-| `$04` | 1 | version: 2 when the sound is ADPCM, otherwise 1 (which older players also read) |
+| `$04` | 1 | version: 3 with the codebook codec, else 2 when the sound is ADPCM, else 1; each file gets the lowest version that covers it, so older players read what they can |
 | `$05` | 1 | flags: 1 audio, 2 stereo, 4 16-bit audio, 8 SID, `$10` checksums, `$20` NTSC display, `$40` PAL display, `$80` ADPCM sound (with 4: played as 16-bit) |
 | `$06` | 2+2 | frame rate numerator / denominator |
 | `$0A` | 4 | frame count |
@@ -133,6 +133,7 @@ stream starts at byte 512.
 | `$21` | 2+2+2+1+1+2 | SID load, init, play address, song, speed (0 = 50 Hz, 1 = 60 Hz), length |
 | `$2B` | 24 | title |
 | `$43` | 4+2+2 | one frame = `q + r/n` CPU cycles |
+| `$4B` | 1 | picture codec: 0 lossless, 1 codebook (version 3) |
 
 A chunk is a type byte, a 2-byte body length (at most 8,192) and the body:
 
@@ -143,6 +144,8 @@ A chunk is a type byte, a 2-byte body length (at most 8,192) and the body:
 | `$03` palette | 768 bytes: red, green, blue register values; shown with the next frame |
 | `$04` frame | end of frame; with checksums, two 32-bit sums of the frame buffer |
 | `$05` SID | tune data, copied to the load address in order |
+| `$06` codebook | codebook codec: a codebook update (below) |
+| `$07` units | codebook codec: runs of 8×4 units, at most 1 KB (below) |
 | `$FF` end | |
 
 Op header byte `OOOLLLLL`: L = 1–29 is the length, L = 30 means 30 + the next byte,
@@ -188,6 +191,50 @@ On a 20 s stereo clip the sound took 27.5 KB/s instead of 88. The encoder runs a
 
 Ops longer than 1 KB run as 1 KB DMA pieces with the SD controller serviced in between,
 each further piece costing about 120 cycles. An SD sector costs about 1,600–2,000 cycles.
+
+### Cinema: the codebook codec (version 3)
+
+A second, lossy picture codec (called Cinema in the app and `--codec cinema`) for when the card is too slow for the lossless one or
+a video should be small, in the spirit of Cinepak and the CD-ROM video codecs of the
+early 1990s (Origin's Wing Commander III codec, which prompted it, turned out to be
+a close cousin of the lossless codec: its low data rate came from footage shot for it).
+`rust/jgl/src/cbook.rs` is the reference; it needs its own player build (`CODEBOOK=1`).
+
+* **Units.** The frame is 2000 units of 8×4 pixels. In the FCM layout unit u (column ×
+  50 + row) is the 32 bytes at u × 32, so runs of units are contiguous memory. A unit is
+  skipped (the back buffer already holds it), copied from the front buffer, or coded as
+  two 4×4 halves:
+  *detailed*, four 2×2 patterns from codebook D (4 index bytes);
+  *smooth*, one 2×2 pattern from codebook S with each pixel doubled (1 byte);
+  *raw*, 16 palette indices.
+* **Codebooks.** D and S hold 256 patterns of 4 palette indices each. The encoder
+  retrains both every frame (k-means in RGB on the units it is likely to code, starting
+  from the last frame's) and sends an entry only when the better match saves more than
+  its 4 bytes cost; a scene's first frame sends both whole.
+* **Choices.** Every unit and half takes whatever costs least in squared RGB error +
+  λ × bytes (`--coarseness`, 100 by default; the app's *Coarseness*). Rate control
+  doubles λ (up to 16×) where the card or the CPU cannot keep up.
+* **Chunks.** `$06`: the book (0 = D, 1 = S), then 32 groups of a mask byte and 4 bytes
+  per set bit. `$07`: runs `TTnnnnnn` of n + 1 units: T = 0 skip, 1 copy, 2 coded (per
+  unit a mode byte, left half in bits 1–0 and right in 3–2: 0 detailed, 1 smooth, 2 raw;
+  then the left half's data, then the right's), 3 = end of chunk. The unit cursor
+  continues across a frame's units chunks.
+
+On the first 20 s of the 1987 music video at 16.67 fps (`juggle65 quality`, against the
+source):
+
+| codec | video | PSNR | blockiness |
+|---|---|---|---|
+| lossless | 491 KB/s | 36.1 dB | 1.03 |
+| lossless, squeezed to fit a 0.30 MB/s card | 342 KB/s | 30.3 dB (vs the denoised source) | 1.13 |
+| codebook, λ 40 | 331 KB/s | 37.9 dB | 1.15 |
+| codebook, λ 100 (default) | 210 KB/s | 36.7 dB | 1.19 |
+| codebook, λ 300 | 116 KB/s | 35.1 dB | 1.26 |
+
+The codebook picture is softer and shows faint 2×2 and 4×4 steps (the blockiness above
+1), with no dither pattern; the lossless one squeezed to the same rate freezes whole
+tiles instead, so moving things smear and lag. At λ 100 the units were 41% skipped and
+10% copied; coded halves 45% detailed, 36% smooth, 19% raw.
 
 ## Encoder
 
@@ -287,6 +334,17 @@ with the quantiser's output.
   timing (110 without it, 112 on an R6), plus about 12 for the DMA work: about 5.5% of
   the CPU for 22 kHz mono, 11% for stereo, 22% for 44 kHz stereo. The encoder's timing
   model charges each block what its predictor costs.
+* **Codebook builds** (`CODEBOOK=1`, PLAYERCB/VERIFYCB/BENCHCB.PRG) replace the op
+  decoder with the codebook decoder; streaming, sound, sync, keys and the return to BASIC
+  are shared. A units chunk is staged by DMA in `$A800` (1 KB); the CPU builds coded units
+  in a 256-byte buffer at `$AC00` (a 4-byte pattern is 4 loads and 4 stores) and one DMA
+  job per 8 units, or per run end, copies them into the back buffer; a copy run is one
+  DMA job from the front buffer. Codebook chunks are read byte by byte into 8 page-wide
+  tables at `$A000-$A7FF` (byte k of entry e at base + k × 256 + e). The SD reader is
+  polled between runs and after each copy (it uses Y, which holds the buffer offset while
+  units are built). Xemu: 16.7 ms a frame on average and 28.7 ms at most at λ 100
+  (16.67 fps: 60 ms a frame), within 7% of the encoder's model. A SID tune may not use
+  `$A000-$AFFF` with this player; the encoder checks.
 * **SID.** CIA 1 timer A calls the tune's play routine at 50 or 60 Hz. The tune runs with
   base page `$00` and the player with `$5F00`, so the tune's zero page is its own. A tune
   must fit in `$0400-$1FFF`, `$6000-$CFFF` or `$E000-$FFF9` (the encoder checks).
@@ -304,6 +362,7 @@ with the quantiser's output.
 | screen output | screenshots at 5 points, including a palette switch: identical to the reference, pixel for pixel |
 | fragmented file | 121 extents: all frames exact |
 | audio rings | bytes written equal the stream's audio, mono 16-bit and stereo 8-bit, across wraps |
+| codebook codec | verify build: 333/333 frame checksums (20 s, 16.67 fps, λ 100, ADPCM sound); 3 screenshots identical to the reference decoder pixel for pixel; bench build: no stalls |
 | ADPCM sound | snapshots of both rings (12,288 samples each, mid-stream and at the end) equal the Rust decoder's output: 16.67 fps stereo and 25 fps mono; all checksums pass. Bench build: 0 stalls for 22 kHz stereo at 16.67 fps and mono at 25 fps; 3 stalled vblanks in 375 frames for 44 kHz stereo at 25 fps |
 | SID | play routine called exactly 100 times in 100 PAL frames |
 | real user path | MOUNT the D81, DLOAD, RUN: finds the video next to the image and plays |
@@ -428,6 +487,11 @@ card's `JUGGLE65` folder).
   a sample (Xemu: 110) and the DMA work 1,491 cycles a piece (Xemu: 1,482), so 125
   cycles a sample in all. The sound sync behaved as with PCM: rate 9134–9136, left and
   right locked. By ear it sounded right.
+* **Codebook codec** (the same 60 s at 16.67 fps, λ 100, 22 kHz stereo ADPCM: 289 KB/s,
+  17 MB instead of 33; bench build, card root): all 1000 frames, no stalls; decoding took
+  19.4 ms a frame on average and 31.3 ms at most (the encoder's model: 18.6 and 30.3),
+  none over the 40 ms a 25 fps frame has; sound rate 9134–9136, left and right locked.
+  On the screen it looked right.
 
 ## Xemu notes (found while measuring)
 
@@ -456,6 +520,8 @@ card's `JUGGLE65` folder).
   yet, but the sound loop does not depend on it. Mono PCM uses channel 0 sent to both sides. A mono SID tune writes only the left SID
   pair.
 * ADPCM sound is checked bit for bit in Xemu, and timed and heard on an R6 (*On a MEGA65 R6*).
+* The codebook codec is checked in Xemu (every frame, screenshots) and played on an R6
+  (60 s, no stalls); its verify build has not been run on an R6.
 * PSID only (no RSID or tunes that install their own interrupt), and illegal NMOS
   opcodes will not run on the 45GS02.
 * The return to BASIC is checked in Xemu (ROM 920413) and on an R6. Another ROM version's `SYS`

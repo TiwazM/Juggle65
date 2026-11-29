@@ -1,8 +1,11 @@
-# Juggle65: lossless full-colour video for the stock MEGA65
+# Juggle65: full-colour video for the stock MEGA65
 
 320×200, 256 colours, 25/30/50/60 fps, PCM or ADPCM sound or a SID tune, streamed
-from the SD card as `.JGL` files. The codec reproduces the indexed frames exactly. A
-45GS02 player written in ACME runs the decoding mostly on the DMAgic.
+from the SD card as `.JGL` files. Two picture codecs: the lossless one reproduces the
+indexed frames exactly, and Cinema (a codebook codec, since 0.1.7) trades a softer picture for
+streams often a third to a half the size. A 45GS02 player written in ACME runs the
+decoding mostly on the DMAgic; each codec has its own player build, and the app writes
+the right one.
 
 | | |
 |---|---|
@@ -98,6 +101,8 @@ Options that matter:
 |---|---|---|
 | `--fps` | 25 | PAL display: 12.5, 16.67, 25, 50. NTSC: 15, 20, 30, 60 (14.99 … 59.94); `30x`/`60x` exact. The lower the rate, the more of the card each frame gets (see the table above) |
 | `--scale` | fit | `fit` (letterbox), `fill` (crop), `stretch` |
+| `--codec` | lossless | `cinema`: the lossy codebook codec (Rust `juggle65` and the app only): on a grainy 1987 music video 210 KB/s instead of 491 at about the same PSNR, softer and slightly blocky. Same `.JGL` extension; its files need the Cinema player, which `--player`/`--d81` and `juggle65 player` pick by themselves |
+| `--coarseness` | 100 | Cinema: larger = smaller and coarser (40: 331 KB/s, 300: 116 KB/s on that video at 16.67 fps) |
 | `--audio-rate`, `--audio-bits`, `--stereo` | 22050, 16, mono | the rate is moved to the nearest one the audio DMA can play exactly (22050 becomes 22018 Hz); `--audio-bits 5` is ADPCM: about as clean as 8-bit at 63% of its size, decoded by the player (about 5–6% of the CPU for 22 kHz mono), and needs a player from 0.1.6 on |
 | `--no-audio` | | |
 | `--sid FILE.sid [--sid-song N]` | | play a PSID tune (50/60 Hz) during the video; with or without PCM sound |

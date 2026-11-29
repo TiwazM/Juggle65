@@ -1,7 +1,11 @@
 ; =============================================================================
 ; JUGGLE65 - player for Juggle65 lossless video streams on a stock MEGA65
 ;
-;   acme -f cbm -o juggle65.prg [-DBENCH=1] [-DVERIFY=1] [-DTHROTTLE=n] juggle65.asm
+;   acme -f cbm -o juggle65.prg [-DBENCH=1] [-DVERIFY=1] [-DTHROTTLE=n] [-DCODEBOOK=1] juggle65.asm
+;
+; CODEBOOK=1 builds the player for the codebook codec (format version 3): the
+; same streaming, sound and exit, with the codebook decoder in place of the
+; lossless op decoder.
 ;
 ; The file name it opens is the zero-terminated string at `fname` (patched by
 ; juggle65.py).  The video file must sit in the SD card directory Hyppo is in
@@ -37,6 +41,7 @@
 !ifndef SDBENCH  { SDBENCH = 0 }    ; only stream the file: measure the SD path
 !ifndef NOLOOP   { NOLOOP = BENCH | VERIFY }
 !ifndef ADPBENCH { ADPBENCH = 0 }   ; time the ADPCM decoder (adb_* counters)
+!ifndef CODEBOOK { CODEBOOK = 0 }   ; the codebook codec's player
 !ifndef PROBE_N  { PROBE_N = 64 }
 !ifndef PROBE_K  { PROBE_K = 1000 }
 
@@ -46,7 +51,9 @@
 ;         $4F00 Hyppo transfer page (setup only), $5000-$57FF extents,
 ;         $5800 header copy, $5900 partition table copy, $5A00-$5D87 ADPCM
 ;         tables and buffers, $5E00 DMA jobs, $5F00 base page.
-;         Free for a SID tune: $0400-$1FFF, $6000-$CFFF, $E000-$FFF9.
+;         Free for a SID tune: $0400-$1FFF, $6000-$CFFF, $E000-$FFF9
+;         (codebook builds: not $A000-$AFFF, which holds CB_D, CB_S, CB_IN,
+;         CB_OUT and the decoder's variables).
 ; attic $8000000 bench records (up to $80BFFFF), $80C0000-$80FFFFF what
 ;       playback overwrites (ROM, bank 1, colour RAM, bank 0 outside the
 ;       player), put back for the return to BASIC; $8100000-$87FFFFF stream
@@ -58,6 +65,17 @@ XFER        = $4f00
 SV          = $4200         ; BASIC's machine state (see save_state)
 SVPAL       = $4300         ; BASIC's palette banks 0 and 1 (2 x 768 bytes)
 SV_BANK     = $0c           ; attic $80C0000-: the saved memory (xfer_tab)
+CB_D        = $a000         ; codebook builds: detailed patterns, byte k of entry e at CB_D + k*256 + e
+CB_S        = $a400         ; ... smooth patterns, likewise
+CB_IN       = $a800         ; ... a staged CH_UNITS chunk (at most 1 KB)
+CB_OUT      = $ac00         ; ... up to 8 decoded units on their way to the back buffer
+CB_VARS     = $ad00
+cb_left     = CB_VARS+0     ; 1  units left in this coded run
+cb_mode     = CB_VARS+1     ; 1  this unit's half modes
+cb_mask     = CB_VARS+2     ; 1  codebook update mask
+cb_n        = CB_VARS+3     ; 1  run length - 1
+cb_cnt      = CB_VARS+4     ; 2  run length in bytes
+cb_dst      = CB_VARS+6     ; 2  back buffer offset of the first staged unit
 ADP_CODE    = $4900         ; ADPCM decoder code (to $4EFF)
 ADP_DLO     = $5a00         ; ADPCM steps, low bytes: index shift*16 + code
 ADP_DHI     = $5b00         ; ... high bytes
@@ -102,6 +120,8 @@ CH_AUDIO    = $02
 CH_PALETTE  = $03
 CH_FRAME    = $04
 CH_SID      = $05
+CH_CBOOK    = $06           ; codebook builds
+CH_UNITS    = $07
 CH_END      = $ff
 
 ; header fields
@@ -392,11 +412,20 @@ locate_file:
     bne .badhdr
     dex
     bpl -
+!if CODEBOOK {
+    lda HDR+4               ; version 3, codec 1: the codebook codec
+    cmp #3
+    bne .badhdr
+    lda HDR+$4b
+    cmp #1
+    beq +
+} else {
     lda HDR+4
     cmp #1
     beq +
     cmp #2                  ; version 2: ADPCM sound
     beq +
+}
 .badhdr:
     lda #4
     jmp .fail
@@ -2043,12 +2072,25 @@ play:
     sta tmp+1
     jsr wait_avail
     lda ctype
+!if CODEBOOK {
+    cmp #CH_UNITS
+    bne +
+    jsr wait_flip
+!if BENCH { jsr bench_start }
+    jsr do_units
+    jmp .release
++   cmp #CH_CBOOK
+    bne +
+    jsr do_cbook
+    jmp .release
+} else {
     cmp #CH_VIDEO
     bne +
     jsr wait_flip
 !if BENCH { jsr bench_start }
     jsr run_ops
     jmp .release
+}
 +   cmp #CH_AUDIO
     bne +
     jsr do_audio
@@ -2571,6 +2613,293 @@ dma_n:
 ; =============================================================================
 ; video ops
 ; =============================================================================
+!if CODEBOOK {
+; =============================================================================
+; codebook decoder (rust/jgl/src/cbook.rs is the reference).  cur = byte
+; offset of the next 8x4 unit in the back buffer (32 bytes each).  Coded units
+; are built in CB_OUT and copied by one DMA job per 8 (or per run end).
+; =============================================================================
+!zone cbook
+; CH_CBOOK: book id, then 32 groups: a mask byte and 4 bytes per set bit
+do_cbook:
+    +GETB
+    asl
+    asl
+    clc
+    adc #>CB_D
+    sta .t0+2
+    adc #1
+    sta .t1+2
+    adc #1
+    sta .t2+2
+    adc #1
+    sta .t3+2
+    ldx #0
+.group:
+    +GETB
+    sta cb_mask
+    ldy #8
+.bit:
+    lsr cb_mask
+    bcc .next
+    +GETB
+.t0: sta CB_D,x
+    +GETB
+.t1: sta CB_D+$100,x
+    +GETB
+.t2: sta CB_D+$200,x
+    +GETB
+.t3: sta CB_D+$300,x
+.next:
+    inx
+    dey
+    bne .bit
+    txa
+    bne .group
+    rts
+
+; CH_UNITS: runs TTnnnnnn (n+1 units): 0 skip, 1 copy from the front buffer,
+; 2 coded (mode byte, left half's data, right half's), 3 end of chunk
+do_units:
+    lda #<CB_IN             ; stage the chunk
+    sta JOBS+JT_COPY+J_DST
+    lda #>CB_IN
+    sta JOBS+JT_COPY+J_DST+1
+    lda #0
+    sta JOBS+JT_COPY+J_DST+2
+    lda clen
+    sta dn
+    lda clen+1
+    sta dn+1
+    ldx #JT_COPY
+    jsr ring_copy
+    lda #<CB_IN
+    sta inp
+    lda #>CB_IN
+    sta inp+1
+    ldz #0
+.run:
+    +SDPOLL
+    jsr .rebase
+    lda (inp),z
+    inz
+    tax
+    and #$3f
+    sta cb_n
+    txa
+    and #$c0
+    beq .skip
+    cmp #$40
+    beq .prev
+    cmp #$80
+    bne +
+    jmp .coded
++   ldz #0                  ; end of chunk (the stream reader needs Z = 0)
+    rts
+
+.skip:
+    jsr .nbytes
+    jsr .advance
+    bra .run
+
+.prev:
+    jsr .nbytes
+    ldx #JT_COPY
+    lda cur
+    sta JOBS+J_SRC,x
+    sta JOBS+J_DST,x
+    lda cur+1
+    sta JOBS+J_SRC+1,x
+    sta JOBS+J_DST+1,x
+    lda fr
+    sta JOBS+J_SRC+2,x
+    lda bk
+    sta JOBS+J_DST+2,x
+    lda cb_cnt
+    sta cnt
+    lda cb_cnt+1
+    sta cnt+1
+    jsr dma_n
+    jsr .advance
+    bra .run
+
+.nbytes:                    ; cb_cnt = (cb_n + 1) * 32
+    lda cb_n
+    clc
+    adc #1
+    sta cb_cnt
+    lda #0
+    sta cb_cnt+1
+    ldx #5
+-   asl cb_cnt
+    rol cb_cnt+1
+    dex
+    bne -
+    rts
+
+.advance:                   ; cur += cb_cnt
+    clc
+    lda cur
+    adc cb_cnt
+    sta cur
+    lda cur+1
+    adc cb_cnt+1
+    sta cur+1
+    rts
+
+.rebase:                    ; inp += Z, Z = 0 (Z stays small: a unit is at most 33 bytes)
+    tza
+    beq +
+    clc
+    adc inp
+    sta inp
+    bcc ++
+    inc inp+1
+++  ldz #0
++   rts
+
+.coded:
+    ldx cb_n
+    inx
+    stx cb_left
+    lda cur
+    sta cb_dst
+    lda cur+1
+    sta cb_dst+1
+    ldy #0                  ; staging offset
+.unit:
+    cpz #$c0
+    bcc +
+    jsr .rebase
++   lda (inp),z
+    inz
+    sta cb_mode
+    and #3
+    jsr .half
+    tya
+    clc
+    adc #4
+    tay
+    lda cb_mode
+    lsr
+    lsr
+    and #3
+    jsr .half
+    tya
+    clc
+    adc #28
+    tay
+    clc                     ; cur += 32
+    lda cur
+    adc #32
+    sta cur
+    bcc +
+    inc cur+1
++   tya
+    bne +
+    jsr .flush              ; 8 units staged
++   dec cb_left
+    bne .unit
+    tya
+    beq +
+    jsr .flush
++   jmp .run
+
+.flush:                     ; CB_OUT (Y bytes, 0 = 256) -> back buffer at cb_dst
+    ldx #JT_COPY
+    lda #<CB_OUT
+    sta JOBS+J_SRC,x
+    lda #>CB_OUT
+    sta JOBS+J_SRC+1,x
+    lda #0
+    sta JOBS+J_SRC+2,x
+    lda cb_dst
+    sta JOBS+J_DST,x
+    lda cb_dst+1
+    sta JOBS+J_DST+1,x
+    lda bk
+    sta JOBS+J_DST+2,x
+    tya
+    sta JOBS+J_CNT,x
+    lda #0
+    cpy #0
+    bne +
+    lda #1
++   sta JOBS+J_CNT+1,x
+    txa
+    sta $d705
+    clc
+    lda cb_dst
+    adc JOBS+JT_COPY+J_CNT
+    sta cb_dst
+    lda cb_dst+1
+    adc JOBS+JT_COPY+J_CNT+1
+    sta cb_dst+1
+    +SDPOLL                 ; (the reader may use Y)
+    ldy #0
+    rts
+
+.half:                      ; A = mode, Y = the half's staging offset
+    asl
+    tax
+    jmp (.htab,x)
+.htab:      !word cb_det, cb_smo, cb_raw, cb_bad
+
+cb_bad:
+    lda #4
+    jmp fatal
+
+; detailed: four patterns from CB_D, one per 2x2 quadrant
+!macro CB_QUAD .o {
+    lda (inp),z
+    inz
+    tax
+    lda CB_D,x
+    sta CB_OUT+.o,y
+    lda CB_D+$100,x
+    sta CB_OUT+.o+1,y
+    lda CB_D+$200,x
+    sta CB_OUT+.o+8,y
+    lda CB_D+$300,x
+    sta CB_OUT+.o+9,y
+}
+cb_det:
+    +CB_QUAD 0
+    +CB_QUAD 2
+    +CB_QUAD 16
+    +CB_QUAD 18
+    rts
+
+; smooth: one pattern from CB_S, each pixel doubled
+!macro CB_SQ .k, .o {
+    lda CB_S+.k*$100,x
+    sta CB_OUT+.o,y
+    sta CB_OUT+.o+1,y
+    sta CB_OUT+.o+8,y
+    sta CB_OUT+.o+9,y
+}
+cb_smo:
+    lda (inp),z
+    inz
+    tax
+    +CB_SQ 0, 0
+    +CB_SQ 1, 2
+    +CB_SQ 2, 16
+    +CB_SQ 3, 18
+    rts
+
+; raw: 16 indices, row by row
+cb_raw:
+!for .r, 0, 3 {
+!for .c, 0, 3 {
+    lda (inp),z
+    inz
+    sta CB_OUT + .r*8 + .c,y
+}
+}
+    rts
+
+} else {
 !zone ops
 run_ops:
 !if BENCH {
@@ -2746,6 +3075,8 @@ op_mask:
     sta dn+1
     jsr ring_copy
     jmp .op
+
+}   ; CODEBOOK
 
 ; =============================================================================
 ; raster interrupt: the vblank clock, flips, palette switch, audio pause
@@ -3150,7 +3481,9 @@ dma_speed:                  ; raster line after a 64000-byte fill and copy -> dm
     +TICKS
     sta dmaspd+12
     stx dmaspd+13
-    jsr run_ops
+!if CODEBOOK = 0 {
+    jsr run_ops             ; (codebook builds have no op decoder to time)
+}
     +TICKS
     sta dmaspd+14
     stx dmaspd+15

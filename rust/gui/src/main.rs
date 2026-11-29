@@ -4,7 +4,7 @@
 mod audio;
 
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, Vec2};
-use jgl::encoder::{self, Cancelled, Display, Event, Options, PaletteMode, Phase, Report};
+use jgl::encoder::{self, Cancelled, Codec, Display, Event, Options, PaletteMode, Phase, Report};
 use jgl::format::{H, W};
 use jgl::media::{self, Scale};
 use jgl::player::{build_player, Build};
@@ -443,7 +443,7 @@ impl App {
                         let mut written = vec![out.clone()];
                         if make_player || make_d81 {
                             let name = out.file_name().unwrap().to_string_lossy().to_uppercase();
-                            let prg = build_player(&name, Build::Plain)?;
+                            let prg = build_player(&name, Build::Plain, rep.codec == Codec::Codebook)?;
                             if make_player {
                                 let p = out.with_extension("PRG");
                                 std::fs::write(&p, &prg)?;
@@ -807,7 +807,7 @@ impl App {
                     ui.checkbox(&mut self.s.use_duration, "Only");
                     ui.add_enabled(self.s.use_duration, egui::DragValue::new(&mut self.s.duration).speed(0.1).range(0.1..=36000.0).suffix(" s"));
                 });
-                ui.add(egui::Slider::new(&mut o.dither, 0.0..=16.0).text("Dither"));
+                ui.add_enabled(o.codec == Codec::Lossless, egui::Slider::new(&mut o.dither, 0.0..=16.0).text("Dither"));
                 ui.add(egui::Slider::new(&mut o.denoise, 0.0..=12.0).text("Denoise")).on_hover_text(
                     "Smooths film grain and camera noise before quantising, so fewer pixels change from frame to frame. \
                      3 suits most videos; try 6 for grainy film or camera footage, 0 for pixel art.",
@@ -819,19 +819,36 @@ impl App {
             });
 
             egui::CollapsingHeader::new(RichText::new("Quality and card speed").strong()).default_open(true).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Codec");
+                    ui.radio_value(&mut o.codec, Codec::Lossless, "Lossless").on_hover_text(
+                        "Every frame exactly as quantised: the sharpest picture, the biggest stream. Busy video needs a fast card.",
+                    );
+                    ui.radio_value(&mut o.codec, Codec::Codebook, "Cinema").on_hover_text(
+                        "Lossy, in the style of early-1990s CD-ROM video: often a third to a half of the size, a softer picture. \
+                         Same .JGL files; they need the Cinema player, which is written with them. Not compatible with SID tunes at $A000-$AFFF.",
+                    );
+                });
+                if o.codec == Codec::Codebook {
+                    ui.add(egui::Slider::new(&mut o.cb_lambda, 20.0..=800.0).logarithmic(true).text("Coarseness"))
+                        .on_hover_text("Higher: a smaller stream and a softer, blockier picture. 100 gives about 200 KB/s on grainy film at 16.67 fps. Rate control raises it where the card cannot keep up.");
+                }
+                ui.add_enabled_ui(o.codec == Codec::Lossless, |ui| {
                 ui.add(egui::Slider::new(&mut o.tile_t, 0.0..=12.0).text("Stabilise")).on_hover_text(
                     "How much colour error is accepted to keep an 8×8 tile from the previous frame. Lower: better picture, more data. 0 = off.",
                 );
                 ui.add(egui::Slider::new(&mut o.tile_max, 0.0..=6.0).text("Stabilise cap"))
                     .on_hover_text("A tile is kept only if no pixel in it is more than this many times 'Stabilise' off. Stops trails behind small moving things. 0 = no cap.");
                 ui.add(egui::Slider::new(&mut o.pix_t, 0.0..=6.0).text("Pixel stabilise"));
+                });
                 let mut mb = o.sd_rate / 1e6;
                 ui.add(egui::Slider::new(&mut mb, 0.3..=4.0).text("SD card MB/s").fixed_decimals(2))
                     .on_hover_text("How fast the MEGA65 reads the card. An R6 with the current core delivers 0.69-0.77 MB/s; the stream is made to fit this.");
                 o.sd_rate = mb * 1e6;
                 ui.add(egui::Slider::new(&mut o.preroll_s, 0.0..=8.0).text("Max buffering s"))
                     .on_hover_text("The longest the player may load before the first frame.");
-                ui.checkbox(&mut o.rate_control, "Rate control").on_hover_text("Stabilise harder where the card cannot keep up.");
+                ui.checkbox(&mut o.rate_control, "Rate control").on_hover_text("Stabilise harder (Cinema: code coarser) where the card cannot keep up.");
+                ui.add_enabled_ui(o.codec == Codec::Lossless, |ui| {
                 egui::ComboBox::from_label("Smallest kept block")
                     .selected_text(match o.stab_block {
                         8 => "8×8",
@@ -847,6 +864,7 @@ impl App {
                     .on_hover_text("Where a whole 8×8 tile cannot be kept from the previous frame, its 8×4 halves or 8×2 strips may be. Smaller pieces mean fewer visible blocks when the card cannot keep up.");
                 ui.add(egui::Slider::new(&mut o.focus, 0.0..=2.0).text("Background first"))
                     .on_hover_text("When the card cannot keep up, keep still, flat parts of the picture from the previous frame more readily than moving, detailed, central ones. 0 = treat all alike.");
+                });
             });
 
             egui::CollapsingHeader::new(RichText::new("Sound").strong()).default_open(true).show(ui, |ui| {
@@ -1029,7 +1047,7 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.heading("Juggle65");
-                ui.label(RichText::new("Lossless full-colour video for the MEGA65").weak());
+                ui.label(RichText::new("Full-colour video for the MEGA65").weak());
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])

@@ -15,7 +15,8 @@ def throttle_ticks(mb_per_s):
     return max(1, int(round(512 / (mb_per_s * 1e6) / LINE_S * 8)))
 
 
-def assemble(out_prg, bench=False, verify=False, throttle=0.0, labels=None, sdbench=False):
+def assemble(out_prg, bench=False, verify=False, throttle=0.0, labels=None, sdbench=False,
+             codebook=False):
     acme = shutil.which("acme")
     if not acme:
         raise SystemExit("acme not found (brew install acme)")
@@ -30,6 +31,8 @@ def assemble(out_prg, bench=False, verify=False, throttle=0.0, labels=None, sdbe
         args.append(f"-DTHROTTLE={throttle_ticks(throttle)}")
     if sdbench:
         args.append("-DSDBENCH=1")
+    if codebook:
+        args.append("-DCODEBOOK=1")
     # extra assembler settings for experiments, e.g. JGL_ASM_DEFINES="-DCPU_MAX=32"
     args += os.environ.get("JGL_ASM_DEFINES", "").split()
     args.append(os.path.abspath(ASM))
@@ -48,7 +51,7 @@ def symbols(lbl_path):
 
 
 def build_player(out_prg, filename="VIDEO.JGL", bench=False, verify=False, throttle=0.0,
-                 sdbench=False):
+                 sdbench=False, codebook=False):
     """Assemble and patch the file name.  Returns the symbol table."""
     out_prg = os.path.abspath(out_prg)
     name = filename.upper().encode("ascii")
@@ -56,7 +59,7 @@ def build_player(out_prg, filename="VIDEO.JGL", bench=False, verify=False, throt
         raise SystemExit("file name must be a plain name of up to 62 characters")
     with tempfile.TemporaryDirectory() as td:
         lbl = os.path.join(td, "p.lbl")
-        assemble(out_prg, bench, verify, throttle, lbl, sdbench)
+        assemble(out_prg, bench, verify, throttle, lbl, sdbench, codebook)
         syms = symbols(lbl)
     data = bytearray(open(out_prg, "rb").read())
     load = data[0] | (data[1] << 8)

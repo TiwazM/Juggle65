@@ -172,11 +172,12 @@ def main():
     work = os.path.join(ROOT, "out", "xemu", f"{tag}-{a.build}-{a.throttle:g}" + (f"-frag{a.fragment}" if a.fragment else ""))
     os.makedirs(work, exist_ok=True)
     prg = os.path.join(work, "JUGGLE65.PRG")
+    data = open(a.file, "rb").read()
+    codebook = len(data) > 0x4B and data[4] == 3 and data[0x4B] == 1   # the codebook codec's player
     syms = player.build_player(prg, a.name, bench=a.build in ("bench", "both"),
                                verify=a.build in ("verify", "both"), throttle=a.throttle,
-                               sdbench=a.build == "sdbench")
+                               sdbench=a.build == "sdbench", codebook=codebook)
     img = make_sd(work, [(a.file, a.name)], a.fragment)
-    data = open(a.file, "rb").read()
     hdr = refdec.unpack_header(data[:512])
     nframes = hdr["frames"]
 

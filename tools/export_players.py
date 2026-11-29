@@ -13,7 +13,9 @@ from jgl.player import build_player  # noqa: E402
 
 OUT = os.path.join(HERE, "..", "rust", "jgl", "players")
 os.makedirs(OUT, exist_ok=True)
-for name, kw in (("PLAYER", {}), ("VERIFY", {"verify": True}), ("BENCH", {"bench": True})):
+for name, kw in (("PLAYER", {}), ("VERIFY", {"verify": True}), ("BENCH", {"bench": True}),
+                 ("PLAYERCB", {"codebook": True}), ("VERIFYCB", {"verify": True, "codebook": True}),
+                 ("BENCHCB", {"bench": True, "codebook": True})):
     path = os.path.join(OUT, name + ".PRG")
     build_player(path, "VIDEO.JGL", **kw)
     data = open(path, "rb").read()

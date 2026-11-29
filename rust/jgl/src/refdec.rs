@@ -103,6 +103,7 @@ pub fn decode(data: &[u8], mut on: impl FnMut(Event) -> Result<()>) -> Result<He
     let mut frame: u32 = 0;
     let mut cur = 0usize;
     let mut pal: Option<&[u8]> = None;
+    let mut books = crate::cbook::Books::default();
     while s < end {
         if s + 3 > data.len() {
             bail!("truncated chunk header at {s}");
@@ -123,6 +124,16 @@ pub fn decode(data: &[u8], mut on: impl FnMut(Event) -> Result<()>) -> Result<He
                     (&mut b[0], &a[0])
                 };
                 cur = run_ops(body, back, front, cur)?;
+            }
+            CH_CBOOK => crate::cbook::apply_book(body, &mut books)?,
+            CH_UNITS => {
+                let (a, b) = bufs.split_at_mut(1);
+                let (back, front) = if frame & 1 == 0 {
+                    (&mut a[0], &b[0])
+                } else {
+                    (&mut b[0], &a[0])
+                };
+                cur = crate::cbook::run_units(body, back, front, cur, &books)?;
             }
             CH_AUDIO => on(Event::Audio(body))?,
             CH_PALETTE => pal = Some(body),
@@ -172,6 +183,7 @@ pub struct Stream {
     frame: u32,
     cur: usize,
     pal: Option<Vec<u8>>,
+    books: crate::cbook::Books,
 }
 
 /// The decoder's whole state before some frame, for seeking.
@@ -182,6 +194,7 @@ pub struct Snapshot {
     cur: usize,
     bufs: [Vec<u8>; 2],
     pal: Option<Vec<u8>>,
+    books: crate::cbook::Books,
 }
 
 impl Snapshot {
@@ -204,6 +217,7 @@ impl Stream {
             frame: 0,
             cur: 0,
             pal: None,
+            books: Default::default(),
         })
     }
 
@@ -213,6 +227,7 @@ impl Stream {
         self.cur = 0;
         self.pal = None;
         self.bufs = [vec![0u8; FB_SIZE], vec![0u8; FB_SIZE]];
+        self.books = Default::default();
     }
 
     pub fn frames_per_second(&self) -> f64 {
@@ -231,6 +246,7 @@ impl Stream {
             cur: self.cur,
             bufs: self.bufs.clone(),
             pal: self.pal.clone(),
+            books: self.books.clone(),
         }
     }
 
@@ -240,6 +256,7 @@ impl Stream {
         self.cur = s.cur;
         self.bufs = s.bufs.clone();
         self.pal = s.pal.clone();
+        self.books = s.books.clone();
     }
 
     /// Decode up to the end of the next frame; returns its number, or None at the end.
@@ -262,6 +279,16 @@ impl Stream {
                         (&mut b[0], &a[0])
                     };
                     self.cur = run_ops(body, back, front, self.cur)?;
+                }
+                CH_CBOOK => crate::cbook::apply_book(body, &mut self.books)?,
+                CH_UNITS => {
+                    let (a, b) = self.bufs.split_at_mut(1);
+                    let (back, front) = if self.frame & 1 == 0 {
+                        (&mut a[0], &b[0])
+                    } else {
+                        (&mut b[0], &a[0])
+                    };
+                    self.cur = crate::cbook::run_units(body, back, front, self.cur, &self.books)?;
                 }
                 CH_PALETTE => self.pal = Some(body.to_vec()),
                 CH_FRAME => {

@@ -7,7 +7,7 @@ use crate::format::*;
 use crate::media::{self, Scale, VideoReader};
 use crate::quantize::{self, Quantizer, Rng};
 use crate::sim::{self, Chunk, Fps, Model};
-use crate::{adpcm, psid, refdec};
+use crate::{adpcm, cbook, psid, refdec};
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -38,6 +38,16 @@ pub enum PaletteMode {
     Scene,
     /// One palette for the whole video.
     Global,
+}
+
+/// The picture codec.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Codec {
+    /// Exact reproduction of the quantised frames (format version 1/2).
+    #[default]
+    Lossless,
+    /// "Cinema": lossy codebook coding (`cbook`, format version 3): far smaller streams.
+    Codebook,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -94,6 +104,10 @@ pub struct Options {
     pub stab_block: u8,
     /// Denoise the source before quantising (0 = off; 3 by default, 6 for film or camera footage).
     pub denoise: f32,
+    pub codec: Codec,
+    /// Codebook codec: squared RGB error worth one byte (larger = smaller, coarser;
+    /// 100 gives about 200 KB/s on grainy film at 16.67 fps).
+    pub cb_lambda: f32,
 }
 
 impl Default for Options {
@@ -123,6 +137,8 @@ impl Default for Options {
             checksums: false,
             display: Display::Auto,
             title: String::new(),
+            codec: Codec::Lossless,
+            cb_lambda: 100.0,
             lam: 0.012,
             denoise: 3.0,
             stab_block: 2,
@@ -184,6 +200,7 @@ impl std::error::Error for Cancelled {}
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Report {
     pub output: PathBuf,
+    pub codec: Codec,
     pub frames: usize,
     pub seconds: f64,
     pub fps: f64,
@@ -214,11 +231,12 @@ impl Report {
     pub fn summary(&self) -> Vec<String> {
         vec![
             format!(
-                "wrote {}: {:.2} MB, {} frames, {:.1} s, lossless ratio {:.2}:1 (video)",
+                "wrote {}: {:.2} MB, {} frames, {:.1} s, {} ratio {:.2}:1 (video)",
                 self.output.display(),
                 self.file_bytes as f64 / 1e6,
                 self.frames,
                 self.seconds,
+                if self.codec == Codec::Codebook { "Cinema" } else { "lossless" },
                 self.ratio
             ),
             format!(
@@ -535,6 +553,19 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
     let sid = match &o.sid {
         Some(p) => {
             let s = psid::load(p, o.sid_song)?;
+            if o.codec == Codec::Codebook
+                && s.load as u32 <= psid::CB_RESERVED.1 as u32
+                && s.end() >= psid::CB_RESERVED.0 as u32
+            {
+                bail!(
+                    "{}: tune occupies ${:04X}-${:04X}; the Cinema player needs ${:04X}-${:04X}",
+                    p.display(),
+                    s.load,
+                    s.end(),
+                    psid::CB_RESERVED.0,
+                    psid::CB_RESERVED.1
+                );
+            }
             flags |= F_SID;
             log!(
                 "  SID '{}' by {}: ${:04X}-${:04X}, init ${:04X}, play ${:04X}, song {}, {} Hz",
@@ -628,6 +659,11 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
     let mut model = Model::new(o.sd_rate, fps, vb, BUFFER_SIZE, None);
     model.preroll(Some(planned_preroll));
     let mut fed = 0usize;
+    let mut cbe = cbook::Encoder::default();
+    let mut q0: Option<Quantizer> = None;
+    if o.codec == Codec::Codebook {
+        rc_levels.resize(rc_levels.len().max(5), 0);
+    }
 
     let mut rd = VideoReader::open(
         input,
@@ -650,6 +686,125 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
             q_scene = sc;
         }
         let qz = q.as_ref().unwrap();
+        if o.codec == Codec::Codebook {
+            if new_pal {
+                q0 = Some(Quantizer::new(&palettes[sc], 0.0));
+            }
+            let q0r = q0.as_ref().unwrap();
+            level = (BUFFER_SIZE as f64).min(level + per_frame_in);
+            let (bi, fi) = (n & 1, (n + 1) & 1);
+            let abody = audio_body(asample(n + lead), asample(n + lead + 1));
+            let fixed = if abody.is_empty() { 0 } else { 3 + abody.len() }
+                + if new_pal { 3 + 768 } else { 0 }
+                + 3
+                + if o.checksums { 8 } else { 0 };
+            let ntries = if o.rate_control { 5 } else { 1 };
+            let mut chosen = None;
+            for ti in 0..ntries {
+                let mut e = cbe.clone();
+                let lam = o.cb_lambda * (1u32 << ti) as f32;
+                let f = e.frame(&rgb, q0r, new_pal, &bufs[fi], &bufs[bi], lam);
+                let size = fixed + f.chunks.iter().map(|c| 3 + c.1.len()).sum::<usize>();
+                let fits = ti == ntries - 1
+                    || (size as f64 <= level - margin && {
+                        let mut m = model.clone();
+                        for c in &chunks[fed..] {
+                            m.feed(c);
+                        }
+                        let mut p = stream.len();
+                        let mut parts: Vec<(u8, usize, u64)> = Vec::new();
+                        if !abody.is_empty() {
+                            parts.push((CH_AUDIO, abody.len(), audio_cycles(&abody)));
+                        }
+                        if new_pal {
+                            parts.push((CH_PALETTE, 768, 2500));
+                        }
+                        for (t, b, cyc) in &f.chunks {
+                            parts.push((*t, b.len(), *cyc));
+                        }
+                        parts.push((CH_FRAME, if o.checksums { 8 } else { 0 }, 40));
+                        for (kind, blen, cyc) in parts {
+                            m.feed(&Chunk {
+                                start: p,
+                                end: p + 3 + blen,
+                                kind,
+                                frame: n as u32,
+                                cycles: cyc,
+                            });
+                            p += 3 + blen;
+                        }
+                        m.lead.map_or(true, |l| {
+                            !m.late && l >= LEAD_MIN * period_cyc && m.ring_level() >= RING_LOW
+                        })
+                    });
+                if fits {
+                    chosen = Some((ti, e, f, size));
+                    break;
+                }
+            }
+            let (ti, e, f, size) = chosen.ok_or_else(|| anyhow!("internal: no frame chosen"))?;
+            cbe = e;
+            if ti > 0 {
+                rc_hits += 1;
+            }
+            rc_levels[ti] += 1;
+            level -= size as f64;
+            if !abody.is_empty() {
+                put(&mut stream, &mut chunks, CH_AUDIO, &abody, n, audio_cycles(&abody));
+            }
+            if new_pal {
+                put(&mut stream, &mut chunks, CH_PALETTE, &palette_regs(&qz.pal), n, 2500);
+            }
+            let mut cyc = 0u64;
+            for (t, b, c) in &f.chunks {
+                put(&mut stream, &mut chunks, *t, b, n, *c);
+                cyc += c;
+            }
+            let (s1, s2) = checksum(&f.lin);
+            let fbody: Vec<u8> = if o.checksums {
+                [s1.to_le_bytes(), s2.to_le_bytes()].concat()
+            } else {
+                Vec::new()
+            };
+            put(&mut stream, &mut chunks, CH_FRAME, &fbody, n, 40);
+            for c in &chunks[fed..] {
+                model.feed(c);
+            }
+            fed = chunks.len();
+            hashes.push(frame_hash(&f.lin));
+            stats_bytes.push(size);
+            stats_cycles.push(cyc);
+            for (k, v) in [
+                "units kept",
+                "units copied",
+                "halves detailed",
+                "halves smooth",
+                "halves raw",
+            ]
+            .iter()
+            .zip(f.stats)
+            {
+                *op_tot.entry(k.to_string()).or_insert(0) += v as u64;
+            }
+            *op_tot.entry("codebook entries".into()).or_insert(0) += f.entries as u64;
+            if last_preview.elapsed() > Duration::from_millis(150) {
+                last_preview = Instant::now();
+                emit!(Event::Preview {
+                    frame: n,
+                    rgb: &refdec::frame_rgb(&f.lin, Some(&palette_regs(&qz.pal))),
+                });
+            }
+            bufs[bi] = f.lin;
+            n += 1;
+            if n % 5 == 0 || n == nframes {
+                emit!(Event::Progress {
+                    phase: Phase::Encode,
+                    done: n,
+                    total: nframes
+                });
+            }
+            continue;
+        }
         let fresh = qz.map(&rgb);
         let weights = quantize::focus_weights(&rgb, prev_src.as_deref(), o.focus);
         level = (BUFFER_SIZE as f64).min(level + per_frame_in);
@@ -850,6 +1005,11 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
         clk_q: q_,
         clk_r: r_ as u16,
         clk_n: n_ as u16,
+        codec: if o.codec == Codec::Codebook {
+            CODEC_CODEBOOK
+        } else {
+            CODEC_LOSSLESS
+        },
     };
     let mut data = hdr.pack();
     data.resize(SECTOR, 0);
@@ -904,11 +1064,12 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
     let secs = nframes as f64 / fps.as_f64();
     let vid: usize = chunks
         .iter()
-        .filter(|c| matches!(c.kind, CH_VIDEO | CH_FRAME | CH_PALETTE))
+        .filter(|c| matches!(c.kind, CH_VIDEO | CH_FRAME | CH_PALETTE | CH_CBOOK | CH_UNITS))
         .map(|c| c.end - c.start)
         .sum();
     let report = Report {
         output: output.to_path_buf(),
+        codec: o.codec,
         frames: nframes,
         seconds: secs,
         fps: fps.as_f64(),

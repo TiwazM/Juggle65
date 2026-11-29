@@ -27,6 +27,15 @@ enum ScaleArg {
     Stretch,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CodecArg {
+    /// Exact frames (format version 1/2)
+    Lossless,
+    /// Lossy codebook coding: far smaller streams, softer picture (version 3, its own player)
+    #[value(alias = "codebook")]
+    Cinema,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum PaletteArg {
     Scene,
@@ -82,6 +91,12 @@ enum Cmd {
         /// Denoise the source first (0 = off; 6 suits film or camera footage)
         #[arg(long, default_value_t = 3.0)]
         denoise: f32,
+        /// Picture codec
+        #[arg(long, value_enum, default_value_t = CodecArg::Lossless)]
+        codec: CodecArg,
+        /// Cinema codec: larger = smaller and coarser (100: ~200 KB/s on grainy film at 16.67 fps)
+        #[arg(long, visible_alias = "cb-lambda", default_value_t = 100.0)]
+        coarseness: f32,
         /// Tile stabilisation threshold
         #[arg(long, default_value_t = 4.0)]
         stabilise: f32,
@@ -172,6 +187,9 @@ enum Cmd {
         /// Check frame checksums
         #[arg(long)]
         verify_build: bool,
+        /// Player for the Cinema codec (found by itself when the file is in the current folder)
+        #[arg(long, alias = "codebook")]
+        cinema: bool,
     },
     /// Put player PRG(s) on a D81 image
     D81 {
@@ -213,6 +231,8 @@ fn main() -> Result<()> {
             scene_threshold,
             dither,
             denoise,
+            codec,
+            coarseness,
             stab_block,
             focus,
             match_search,
@@ -254,6 +274,11 @@ fn main() -> Result<()> {
                 scene_threshold,
                 dither,
                 denoise,
+                codec: match codec {
+                    CodecArg::Lossless => encoder::Codec::Lossless,
+                    CodecArg::Cinema => encoder::Codec::Codebook,
+                },
+                cb_lambda: coarseness,
                 stab_block,
                 focus,
                 match_search,
@@ -302,7 +327,7 @@ fn main() -> Result<()> {
             }
             if player || d81 {
                 let name = out.file_name().unwrap().to_string_lossy().to_uppercase();
-                let prg = build_player(&name, Build::Plain)?;
+                let prg = build_player(&name, Build::Plain, rep.codec == encoder::Codec::Codebook)?;
                 let prg_path = out.with_extension("PRG");
                 std::fs::write(&prg_path, &prg)?;
                 eprintln!("player for {name}: {}", prg_path.display());
@@ -371,6 +396,8 @@ fn main() -> Result<()> {
                 let name = match t {
                     CH_VIDEO => "video".to_string(),
                     CH_AUDIO => "audio".to_string(),
+                    CH_CBOOK => "codebook".to_string(),
+                    CH_UNITS => "units".to_string(),
                     CH_PALETTE => "palette".to_string(),
                     CH_FRAME => "frame".to_string(),
                     CH_SID => "sid".to_string(),
@@ -443,6 +470,7 @@ fn main() -> Result<()> {
             file,
             bench,
             verify_build,
+            cinema,
         } => {
             let build = match (bench, verify_build) {
                 (true, true) => bail!("choose --bench or --verify-build"),
@@ -450,7 +478,16 @@ fn main() -> Result<()> {
                 (false, true) => Build::Verify,
                 _ => Build::Plain,
             };
-            std::fs::write(&output, build_player(&file, build)?)?;
+            // a file in the current folder tells which codec it uses
+            let cb = cinema
+                || std::fs::read(&file)
+                    .ok()
+                    .and_then(|d| Header::unpack(&d[..SECTOR.min(d.len())]).ok())
+                    .is_some_and(|h| h.codec == CODEC_CODEBOOK);
+            std::fs::write(&output, build_player(&file, build, cb)?)?;
+            if cb {
+                println!("(Cinema player)");
+            }
             println!("{}", output.display());
         }
         Cmd::D81 { output, files, label } => {

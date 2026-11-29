@@ -179,7 +179,7 @@ impl Model {
             }
             self.wait(STEP.min(8100.0));
         }
-        let pic = matches!(c.kind, CH_VIDEO | CH_PALETTE | CH_FRAME);
+        let pic = matches!(c.kind, CH_VIDEO | CH_PALETTE | CH_FRAME | CH_UNITS);
         if pic {
             if let Some((fl, ft)) = self.flip {
                 if c.frame >= 1 && fl == c.frame - 1 && ft > self.t {

@@ -5,6 +5,8 @@ use std::path::Path;
 
 /// Bank-0 memory the player leaves free; a tune must lie in one range.
 pub const FREE_RANGES: [(u16, u16); 3] = [(0x0400, 0x1FFF), (0x6000, 0xCFFF), (0xE000, 0xFFF9)];
+/// ... except this, which the codebook codec's player uses (codebooks and buffers).
+pub const CB_RESERVED: (u16, u16) = (0xA000, 0xAFFF);
 
 #[derive(Clone, Debug)]
 pub struct Sid {

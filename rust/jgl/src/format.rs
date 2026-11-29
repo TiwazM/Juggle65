@@ -25,6 +25,9 @@ pub const CH_AUDIO: u8 = 0x02;
 pub const CH_PALETTE: u8 = 0x03;
 pub const CH_FRAME: u8 = 0x04;
 pub const CH_SID: u8 = 0x05;
+/// Codebook codec (version 3): a codebook update, and the frame's units.
+pub const CH_CBOOK: u8 = 0x06;
+pub const CH_UNITS: u8 = 0x07;
 pub const CH_END: u8 = 0xFF;
 
 pub const OP_SKIP: u8 = 0;
@@ -50,11 +53,15 @@ pub const F_PAL: u8 = 0x40;
 pub const F_ADPCM: u8 = 0x80;
 
 pub const MAGIC: &[u8; 4] = b"JUGL";
-/// The newest format version (2: block ADPCM sound).  Files without ADPCM are
-/// written as version 1, which older players also read.
-pub const VERSION: u8 = 2;
+/// The newest format version (2: block ADPCM sound, 3: the codebook codec).
+/// A file gets the lowest version that covers it, so older players read what
+/// they can.
+pub const VERSION: u8 = 3;
+/// Header byte `$4B`: the picture codec.
+pub const CODEC_LOSSLESS: u8 = 0;
+pub const CODEC_CODEBOOK: u8 = 1;
 pub const CPU_HZ: u64 = 40_500_000;
-pub const HEADER_SIZE: usize = 75;
+pub const HEADER_SIZE: usize = 76;
 
 pub fn len_hdr_size(n: usize) -> usize {
     if n <= 29 {
@@ -209,13 +216,25 @@ pub struct Header {
     pub clk_q: u32,
     pub clk_r: u16,
     pub clk_n: u16,
+    pub codec: u8,
 }
 
 impl Header {
+    /// The lowest format version that covers this file.
+    pub fn min_version(&self) -> u8 {
+        if self.codec != CODEC_LOSSLESS {
+            3
+        } else if self.flags & F_ADPCM != 0 {
+            2
+        } else {
+            1
+        }
+    }
+
     pub fn pack(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(HEADER_SIZE);
         b.extend_from_slice(MAGIC);
-        b.push(if self.flags & F_ADPCM != 0 { 2 } else { 1 });
+        b.push(self.min_version());
         b.push(self.flags);
         b.extend_from_slice(&self.fps_num.to_le_bytes());
         b.extend_from_slice(&self.fps_den.to_le_bytes());
@@ -243,6 +262,7 @@ impl Header {
         b.extend_from_slice(&self.clk_q.to_le_bytes());
         b.extend_from_slice(&self.clk_r.to_le_bytes());
         b.extend_from_slice(&self.clk_n.to_le_bytes());
+        b.push(self.codec);
         debug_assert_eq!(b.len(), HEADER_SIZE);
         b
     }
@@ -280,6 +300,7 @@ impl Header {
             clk_q: u32_(67),
             clk_r: u16_(71),
             clk_n: u16_(73),
+            codec: b[75],
         })
     }
 }

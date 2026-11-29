@@ -45,6 +45,8 @@ CH_AUDIO = 0x02
 CH_PALETTE = 0x03
 CH_FRAME = 0x04
 CH_SID = 0x05
+CH_CBOOK = 0x06                 # codebook codec (version 3, header byte $4B = 1):
+CH_UNITS = 0x07                 # see rust/jgl/src/cbook.rs
 CH_END = 0xFF
 
 # --- video ops: header byte OOOLLLLL

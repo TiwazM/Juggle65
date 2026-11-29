@@ -6,7 +6,7 @@ and as the model the 45GS02 player is tested against.
 import numpy as np
 
 from .format import (FB_SIZE, SECTOR, CH_VIDEO, CH_AUDIO, CH_PALETTE, CH_FRAME,
-                     CH_SID, CH_END, OP_SKIP, OP_LIT, OP_FILL, OP_PREV, OP_MOVE,
+                     CH_SID, CH_END, CH_CBOOK, CH_UNITS, OP_SKIP, OP_LIT, OP_FILL, OP_PREV, OP_MOVE,
                      OP_MASK, OP_SELF, OP_EXT, EXT_END, unpack_header, checksum,
                      F_CHECKSUM)
 
@@ -68,6 +68,58 @@ def run_ops(body, back, front, cur):
         cur += n
 
 
+# --- codebook codec (rust/jgl/src/cbook.rs is the reference)
+_QUAD = (0, 2, 16, 18)
+_PIX = (0, 1, 8, 9)
+
+
+def apply_book(body, books):
+    t = books[body[0]]
+    i = 1
+    for g in range(32):
+        m = body[i]; i += 1
+        for k in range(8):
+            if m >> k & 1:
+                t[g * 8 + k] = bytes(body[i:i + 4]); i += 4
+    if i != len(body):
+        raise DecodeError("codebook chunk length")
+
+
+def run_units(body, back, front, cur, books):
+    """Execute a CH_UNITS chunk; cur is the unit cursor."""
+    i = 0
+    while True:
+        h = body[i]; i += 1
+        t, n = h >> 6, (h & 63) + 1
+        if t == 3:
+            return cur
+        if t == 1:
+            back[cur * 32:(cur + n) * 32] = front[cur * 32:(cur + n) * 32]
+        elif t == 2:
+            for u in range(cur, cur + n):
+                m = body[i]; i += 1
+                o = u * 32
+                for h2 in range(2):
+                    mode, base = m >> (2 * h2) & 3, o + 4 * h2
+                    if mode == 0:
+                        for q in range(4):
+                            e = books[0][body[i + q]]
+                            for p in range(4):
+                                back[base + _QUAD[q] + _PIX[p]] = e[p]
+                        i += 4
+                    elif mode == 1:
+                        e = books[1][body[i]]; i += 1
+                        for q in range(4):
+                            for p in range(4):
+                                back[base + _QUAD[q] + _PIX[p]] = e[q]
+                    elif mode == 2:
+                        for r in range(4):
+                            back[base + r * 8:base + r * 8 + 4] = np.frombuffer(body, np.uint8, 4, i); i += 4
+                    else:
+                        raise DecodeError("bad half mode")
+        cur += n
+
+
 def decode(data, want_frames=True):
     """Yield events: ('frame', n, linear_frame, palette_regs),
     ('audio', bytes), ('sid', bytes), ('checksum_ok', n)."""
@@ -78,6 +130,7 @@ def decode(data, want_frames=True):
     frame = 0
     cur = 0
     pal = None
+    books = [[bytes(4)] * 256, [bytes(4)] * 256]
     while s < end:
         t = data[s]
         ln = data[s + 1] | (data[s + 2] << 8)
@@ -86,6 +139,11 @@ def decode(data, want_frames=True):
         if t == CH_VIDEO:
             back, front = bufs[frame & 1], bufs[(frame + 1) & 1]
             cur = run_ops(body, back, front, cur)
+        elif t == CH_CBOOK:
+            apply_book(body, books)
+        elif t == CH_UNITS:
+            back, front = bufs[frame & 1], bufs[(frame + 1) & 1]
+            cur = run_units(body, back, front, cur, books)
         elif t == CH_AUDIO:
             yield ("audio", body)
         elif t == CH_PALETTE:

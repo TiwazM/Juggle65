@@ -5,6 +5,7 @@
 //! (`jgl/`); the file format is described in DESIGN.md.
 
 pub mod adpcm;
+pub mod cbook;
 pub mod codec;
 pub mod d81;
 pub mod denoise;

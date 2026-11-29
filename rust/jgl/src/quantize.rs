@@ -16,6 +16,7 @@ const BAYER4: [[f32; 4]; 4] = [
 ];
 
 /// Small deterministic PRNG (xoshiro256**).
+#[derive(Clone)]
 pub struct Rng([u64; 4]);
 
 impl Rng {
