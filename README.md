@@ -1,3 +1,5 @@
+<p align="center"><img src="rust/gui/assets/logo.png" width="160" alt="Juggle65 logo: three mirror balls juggled over a checkerboard"></p>
+
 # Juggle65: full-colour video for the stock MEGA65
 
 320×200, 256 colours, 25/30/50/60 fps, PCM or ADPCM sound or a SID tune, streamed
@@ -16,6 +18,7 @@ the right one.
 | `tools/xemu_run.py` | runs the player in Xemu: verify, benchmark, screenshots, emulated SD card speed |
 | `tools/hw_run.py` | runs a player build on a real MEGA65 over the serial monitor and collects its results |
 | `tools/synth.py` | synthetic streams for decoder microbenchmarks |
+| `tools/logo/render_logo.py` | ray-traces the logo and writes the app's icons (`--export rust/gui/assets`) |
 | `tests/` | codec round-trip tests, a test SID tune |
 | `DESIGN.md` | format specification, design decisions, measurements |
 

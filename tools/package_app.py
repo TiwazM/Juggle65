@@ -19,6 +19,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
+ASSETS = os.path.join(ROOT, "rust", "gui", "assets")   # icons, from tools/logo/render_logo.py --export
 
 
 def version():
@@ -36,7 +37,7 @@ def find(d, name):
     raise SystemExit(f"{name} not found in {d}")
 
 
-README = """Juggle65 {ver}: lossless full-colour video for the MEGA65
+README = """Juggle65 {ver}: full-colour video for the MEGA65
 
   {app}  the encoder app: open or drop a video, press Encode
   {cli}  the same encoder on the command line ({cli} --help)
@@ -45,11 +46,30 @@ The app writes NAME.JGL (the video), NAME.PRG (the player) and NAME.D81 (a
 disk image holding the player).  Copy the .JGL and .D81 into the same folder
 on the MEGA65's SD card, then: MOUNT "NAME.D81", DLOAD "NAME", RUN.
 
-25 fps (PAL) or 30 fps (NTSC) suit the MEGA65's SD card speed best.
+Two picture codecs: Lossless (exact frames) and Cinema (smaller files, a
+softer picture); each file gets the player for its codec.
 
 FFmpeg (ffmpeg, ffprobe) is included to read videos; it is licensed under the
 LGPL (see FFMPEG-LICENSE.txt; source: FFMPEG-SOURCE.txt).
 https://github.com/TiwazM/Juggle65
+"""
+
+
+# Linux menu entry; install.sh-free: the README says how to put it in place
+DESKTOP = """[Desktop Entry]
+Type=Application
+Name=Juggle65
+Comment=Turn videos into full-colour video for the MEGA65
+Exec=juggle65-app %f
+Icon=juggle65
+Categories=AudioVideo;Video;
+"""
+
+DESKTOP_HELP = """
+To add Juggle65 to your desktop's menu: put this folder on your PATH (or
+change Exec= in juggle65.desktop to the full path of juggle65-app), then
+  cp juggle65.desktop ~/.local/share/applications/
+  cp juggle65.png ~/.local/share/icons/hicolor/512x512/apps/
 """
 
 
@@ -80,12 +100,14 @@ def macos(a, ver, stage):
               os.path.join(res, "ffmpeg"), os.path.join(res, "ffprobe")):
         make_exec(p)
     licences(a.ffmpeg, res)
+    shutil.copy(os.path.join(ASSETS, "juggle65.icns"), os.path.join(res, "Juggle65.icns"))
     with open(os.path.join(res, "README.txt"), "w") as f:
         f.write(README.format(ver=ver, app="Juggle65.app", cli="Juggle65.app/Contents/MacOS/juggle65-cli"))
     with open(os.path.join(app, "Contents", "Info.plist"), "wb") as f:
         plistlib.dump({
             "CFBundleName": "Juggle65", "CFBundleDisplayName": "Juggle65",
             "CFBundleIdentifier": "io.github.tiwazm.juggle65", "CFBundleExecutable": "Juggle65",
+            "CFBundleIconFile": "Juggle65",
             "CFBundlePackageType": "APPL", "CFBundleShortVersionString": ver, "CFBundleVersion": ver,
             "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
             "LSApplicationCategoryType": "public.app-category.video",
@@ -126,8 +148,11 @@ def linux(a, ver, stage):
         shutil.copy(find(a.ffmpeg, t), os.path.join(d, t))
         make_exec(os.path.join(d, t))
     licences(a.ffmpeg, d)
+    shutil.copy(os.path.join(ASSETS, "juggle65.png"), os.path.join(d, "juggle65.png"))
+    with open(os.path.join(d, "juggle65.desktop"), "w") as f:
+        f.write(DESKTOP)
     with open(os.path.join(d, "README.txt"), "w") as f:
-        f.write(README.format(ver=ver, app="juggle65-app", cli="juggle65"))
+        f.write(README.format(ver=ver, app="juggle65-app", cli="juggle65") + DESKTOP_HELP)
     out = os.path.join(a.out, f"Juggle65-{ver}-linux-{a.arch}.tar.gz")
     with tarfile.open(out, "w:gz") as t:
         t.add(d, arcname="juggle65")

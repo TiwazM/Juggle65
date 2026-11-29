@@ -15,13 +15,34 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// The window's icon: assets/icon.png (256 px RGBA, made by tools/logo/render_logo.py).
+fn app_icon() -> Option<egui::IconData> {
+    let dec = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../assets/icon.png")[..]));
+    let mut rd = dec.read_info().ok()?;
+    let (w, h) = (rd.info().width, rd.info().height);
+    let mut buf = vec![0; (w * h * 4) as usize];
+    let info = rd.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    Some(egui::IconData {
+        rgba: buf,
+        width: w,
+        height: h,
+    })
+}
+
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Juggle65")
+        .with_inner_size([1060.0, 720.0])
+        .with_min_inner_size([820.0, 560.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Juggle65")
-            .with_inner_size([1060.0, 720.0])
-            .with_min_inner_size([820.0, 560.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native("Juggle65", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -782,6 +803,20 @@ impl App {
                 if let Some(p) = current {
                     ui.label(RichText::new(p.4).small().weak());
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Codec");
+                    ui.radio_value(&mut o.codec, Codec::Lossless, "Lossless").on_hover_text(
+                        "Every frame exactly as quantised: the sharpest picture, the biggest stream. Busy video needs a fast card.",
+                    );
+                    ui.radio_value(&mut o.codec, Codec::Codebook, "Cinema").on_hover_text(
+                        "Lossy, in the style of early-1990s CD-ROM video: often a third to a half of the size, a softer picture. \
+                         Same .JGL files; they need the Cinema player, which is written with them. Not compatible with SID tunes at $A000-$AFFF.",
+                    );
+                });
+                if o.codec == Codec::Codebook {
+                    ui.add(egui::Slider::new(&mut o.cb_lambda, 20.0..=800.0).logarithmic(true).text("Coarseness"))
+                        .on_hover_text("Higher: a smaller stream and a softer, blockier picture. 100 gives about 200 KB/s on grainy film at 16.67 fps. Rate control raises it where the card cannot keep up.");
+                }
                 let cur = FPS_CHOICES.iter().find(|c| c.0 == o.fps).map_or(o.fps.clone(), |c| c.1.to_string());
                 egui::ComboBox::from_label("Frame rate").selected_text(cur).show_ui(ui, |ui| {
                     for (v, label) in FPS_CHOICES {
@@ -806,64 +841,6 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.s.use_duration, "Only");
                     ui.add_enabled(self.s.use_duration, egui::DragValue::new(&mut self.s.duration).speed(0.1).range(0.1..=36000.0).suffix(" s"));
-                });
-                ui.add_enabled(o.codec == Codec::Lossless, egui::Slider::new(&mut o.dither, 0.0..=16.0).text("Dither"));
-                ui.add(egui::Slider::new(&mut o.denoise, 0.0..=12.0).text("Denoise")).on_hover_text(
-                    "Smooths film grain and camera noise before quantising, so fewer pixels change from frame to frame. \
-                     3 suits most videos; try 6 for grainy film or camera footage, 0 for pixel art.",
-                );
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut o.palette, PaletteMode::Scene, "Palette per scene");
-                    ui.radio_value(&mut o.palette, PaletteMode::Global, "One palette");
-                });
-            });
-
-            egui::CollapsingHeader::new(RichText::new("Quality and card speed").strong()).default_open(true).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Codec");
-                    ui.radio_value(&mut o.codec, Codec::Lossless, "Lossless").on_hover_text(
-                        "Every frame exactly as quantised: the sharpest picture, the biggest stream. Busy video needs a fast card.",
-                    );
-                    ui.radio_value(&mut o.codec, Codec::Codebook, "Cinema").on_hover_text(
-                        "Lossy, in the style of early-1990s CD-ROM video: often a third to a half of the size, a softer picture. \
-                         Same .JGL files; they need the Cinema player, which is written with them. Not compatible with SID tunes at $A000-$AFFF.",
-                    );
-                });
-                if o.codec == Codec::Codebook {
-                    ui.add(egui::Slider::new(&mut o.cb_lambda, 20.0..=800.0).logarithmic(true).text("Coarseness"))
-                        .on_hover_text("Higher: a smaller stream and a softer, blockier picture. 100 gives about 200 KB/s on grainy film at 16.67 fps. Rate control raises it where the card cannot keep up.");
-                }
-                ui.add_enabled_ui(o.codec == Codec::Lossless, |ui| {
-                ui.add(egui::Slider::new(&mut o.tile_t, 0.0..=12.0).text("Stabilise")).on_hover_text(
-                    "How much colour error is accepted to keep an 8×8 tile from the previous frame. Lower: better picture, more data. 0 = off.",
-                );
-                ui.add(egui::Slider::new(&mut o.tile_max, 0.0..=6.0).text("Stabilise cap"))
-                    .on_hover_text("A tile is kept only if no pixel in it is more than this many times 'Stabilise' off. Stops trails behind small moving things. 0 = no cap.");
-                ui.add(egui::Slider::new(&mut o.pix_t, 0.0..=6.0).text("Pixel stabilise"));
-                });
-                let mut mb = o.sd_rate / 1e6;
-                ui.add(egui::Slider::new(&mut mb, 0.3..=4.0).text("SD card MB/s").fixed_decimals(2))
-                    .on_hover_text("How fast the MEGA65 reads the card. An R6 with the current core delivers 0.69-0.77 MB/s; the stream is made to fit this.");
-                o.sd_rate = mb * 1e6;
-                ui.add(egui::Slider::new(&mut o.preroll_s, 0.0..=8.0).text("Max buffering s"))
-                    .on_hover_text("The longest the player may load before the first frame.");
-                ui.checkbox(&mut o.rate_control, "Rate control").on_hover_text("Stabilise harder (Cinema: code coarser) where the card cannot keep up.");
-                ui.add_enabled_ui(o.codec == Codec::Lossless, |ui| {
-                egui::ComboBox::from_label("Smallest kept block")
-                    .selected_text(match o.stab_block {
-                        8 => "8×8",
-                        4 => "8×4",
-                        _ => "8×2",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut o.stab_block, 2, "8×2 (least blocky)");
-                        ui.selectable_value(&mut o.stab_block, 4, "8×4");
-                        ui.selectable_value(&mut o.stab_block, 8, "8×8 (0.1.3 and before)");
-                    })
-                    .response
-                    .on_hover_text("Where a whole 8×8 tile cannot be kept from the previous frame, its 8×4 halves or 8×2 strips may be. Smaller pieces mean fewer visible blocks when the card cannot keep up.");
-                ui.add(egui::Slider::new(&mut o.focus, 0.0..=2.0).text("Background first"))
-                    .on_hover_text("When the card cannot keep up, keep still, flat parts of the picture from the previous frame more readily than moving, detailed, central ones. 0 = treat all alike.");
                 });
             });
 
@@ -909,6 +886,52 @@ impl App {
                         o.sid_song = use_song.then_some(song);
                     });
                 }
+            });
+
+            egui::CollapsingHeader::new(RichText::new("Fine tuning").strong()).default_open(false).show(ui, |ui| {
+                ui.label(RichText::new("The presets set these sensibly; change them only to fine-tune.").small().weak());
+                ui.add_enabled(o.codec == Codec::Lossless, egui::Slider::new(&mut o.dither, 0.0..=16.0).text("Dither"));
+                ui.add(egui::Slider::new(&mut o.denoise, 0.0..=12.0).text("Denoise")).on_hover_text(
+                    "Smooths film grain and camera noise before quantising, so fewer pixels change from frame to frame. \
+                     3 suits most videos; try 6 for grainy film or camera footage, 0 for pixel art.",
+                );
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut o.palette, PaletteMode::Scene, "Palette per scene");
+                    ui.radio_value(&mut o.palette, PaletteMode::Global, "One palette");
+                });
+                ui.separator();
+                ui.add_enabled_ui(o.codec == Codec::Lossless, |ui| {
+                ui.add(egui::Slider::new(&mut o.tile_t, 0.0..=12.0).text("Stabilise")).on_hover_text(
+                    "How much colour error is accepted to keep an 8×8 tile from the previous frame. Lower: better picture, more data. 0 = off.",
+                );
+                ui.add(egui::Slider::new(&mut o.tile_max, 0.0..=6.0).text("Stabilise cap"))
+                    .on_hover_text("A tile is kept only if no pixel in it is more than this many times 'Stabilise' off. Stops trails behind small moving things. 0 = no cap.");
+                ui.add(egui::Slider::new(&mut o.pix_t, 0.0..=6.0).text("Pixel stabilise"));
+                });
+                let mut mb = o.sd_rate / 1e6;
+                ui.add(egui::Slider::new(&mut mb, 0.3..=4.0).text("SD card MB/s").fixed_decimals(2))
+                    .on_hover_text("How fast the MEGA65 reads the card. An R6 with the current core delivers 0.69-0.77 MB/s; the stream is made to fit this.");
+                o.sd_rate = mb * 1e6;
+                ui.add(egui::Slider::new(&mut o.preroll_s, 0.0..=8.0).text("Max buffering s"))
+                    .on_hover_text("The longest the player may load before the first frame.");
+                ui.checkbox(&mut o.rate_control, "Rate control").on_hover_text("Stabilise harder (Cinema: code coarser) where the card cannot keep up.");
+                ui.add_enabled_ui(o.codec == Codec::Lossless, |ui| {
+                egui::ComboBox::from_label("Smallest kept block")
+                    .selected_text(match o.stab_block {
+                        8 => "8×8",
+                        4 => "8×4",
+                        _ => "8×2",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut o.stab_block, 2, "8×2 (least blocky)");
+                        ui.selectable_value(&mut o.stab_block, 4, "8×4");
+                        ui.selectable_value(&mut o.stab_block, 8, "8×8 (0.1.3 and before)");
+                    })
+                    .response
+                    .on_hover_text("Where a whole 8×8 tile cannot be kept from the previous frame, its 8×4 halves or 8×2 strips may be. Smaller pieces mean fewer visible blocks when the card cannot keep up.");
+                ui.add(egui::Slider::new(&mut o.focus, 0.0..=2.0).text("Background first"))
+                    .on_hover_text("When the card cannot keep up, keep still, flat parts of the picture from the previous frame more readily than moving, detailed, central ones. 0 = treat all alike.");
+                });
             });
 
             egui::CollapsingHeader::new(RichText::new("Advanced").strong()).default_open(false).show(ui, |ui| {
@@ -960,8 +983,13 @@ impl App {
                 ui.end_row();
                 ui.label("Data rate");
                 ui.label(format!(
-                    "{:.0} KB/s (lossless ratio {:.1}:1)",
+                    "{:.0} KB/s ({} ratio {:.1}:1)",
                     r.avg_rate / 1e3,
+                    if r.codec == Codec::Codebook {
+                        "Cinema"
+                    } else {
+                        "lossless"
+                    },
                     r.ratio
                 ));
                 ui.end_row();
@@ -1137,5 +1165,14 @@ impl eframe::App for App {
                         });
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn icon_decodes() {
+        let i = super::app_icon().expect("assets/icon.png is a 256 px RGBA PNG");
+        assert_eq!((i.width, i.height, i.rgba.len()), (256, 256, 256 * 256 * 4));
     }
 }
