@@ -72,7 +72,9 @@ FFmpeg. On a 1987 music video, 3 cut the data the video needs by 9% and 6 by
 for grainy footage.
 
 Builds for macOS (Apple silicon), Windows and Linux come from GitHub Actions
-(`.github/workflows/app.yml`), each with an LGPL build of FFmpeg inside; a tag
+(`.github/workflows/app.yml`), each with an LGPL build of FFmpeg inside
+(`tools/build_ffmpeg.sh`; it includes the dav1d decoder, so AV1 videos such as
+many WebM downloads open too); a tag
 `v*` publishes them as a release. The macOS app is not notarised: the first
 time, right-click it and choose Open.
 

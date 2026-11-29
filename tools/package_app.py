@@ -50,7 +50,8 @@ Two picture codecs: Lossless (exact frames) and Cinema (smaller files, a
 softer picture); each file gets the player for its codec.
 
 FFmpeg (ffmpeg, ffprobe) is included to read videos; it is licensed under the
-LGPL (see FFMPEG-LICENSE.txt; source: FFMPEG-SOURCE.txt).
+LGPL, and the dav1d AV1 decoder inside it under the BSD 2-clause licence (see
+FFMPEG-LICENSE.txt; source: FFMPEG-SOURCE.txt).
 https://github.com/TiwazM/Juggle65
 """
 

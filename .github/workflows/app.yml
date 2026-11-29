@@ -49,7 +49,10 @@ jobs:
           key: ffmpeg-${{ matrix.name }}-${{ env.FFMPEG_VERSION }}-${{ hashFiles('tools/build_ffmpeg.sh') }}
       - name: Tools
         if: steps.cache.outputs.cache-hit != 'true' && matrix.name != 'macos'
-        run: sudo apt-get update && sudo apt-get install -y nasm ${{ matrix.name == 'windows' && 'mingw-w64 libz-mingw-w64-dev' || 'zlib1g-dev' }}
+        run: sudo apt-get update && sudo apt-get install -y nasm meson ninja-build pkg-config ${{ matrix.name == 'windows' && 'mingw-w64 libz-mingw-w64-dev' || 'zlib1g-dev' }}
+      - name: Tools (macOS)
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.name == 'macos'
+        run: brew install meson ninja pkgconf
       - name: Build
         if: steps.cache.outputs.cache-hit != 'true'
         run: bash tools/build_ffmpeg.sh ${{ matrix.name }} "$FFMPEG_VERSION" "$PWD/ffmpeg-dist"

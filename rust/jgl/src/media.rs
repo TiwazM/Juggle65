@@ -77,6 +77,23 @@ pub struct Info {
     pub duration: f64,
 }
 
+/// FFmpeg's messages for an error report: each distinct line once, at most
+/// six of them (a broken stream can repeat the same complaint for every frame).
+pub fn summarize_errors(text: &str) -> String {
+    const MAX: usize = 6;
+    let mut seen = std::collections::HashSet::new();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && seen.insert(*l))
+        .collect();
+    let mut out = lines[..lines.len().min(MAX)].join("\n");
+    if lines.len() > MAX {
+        out += &format!("\n(and {} more)", lines.len() - MAX);
+    }
+    out
+}
+
 pub fn probe(path: &Path) -> Result<Info> {
     let out = command("ffprobe")?
         .args(["-v", "error", "-show_streams", "-show_format", "-of", "json"])
@@ -87,7 +104,7 @@ pub fn probe(path: &Path) -> Result<Info> {
         bail!(
             "ffprobe failed on {}:\n{}",
             path.display(),
-            String::from_utf8_lossy(&out.stderr)
+            summarize_errors(&String::from_utf8_lossy(&out.stderr))
         );
     }
     let j: serde_json::Value = serde_json::from_slice(&out.stdout)?;
@@ -229,13 +246,13 @@ impl VideoReader {
         })
     }
 
-    /// What FFmpeg reported (once it has finished), trimmed.
+    /// What FFmpeg reported (once it has finished), shortened.
     pub fn errors(&mut self) -> String {
         let _ = self.child.wait();
         for _ in 0..50 {
             if let Ok(g) = self.stderr.lock() {
                 if !g.is_empty() {
-                    return g.trim().to_string();
+                    return summarize_errors(&g);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -297,7 +314,10 @@ pub fn audio_pcm(path: &Path, rate: u32, channels: u32, start: Option<f64>, dura
         out = run(Some("aresample=filter_size=64:phase_shift=12:cutoff=0.97"))?;
     }
     if !out.status.success() {
-        bail!("ffmpeg audio decode failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        bail!(
+            "ffmpeg audio decode failed:\n{}",
+            summarize_errors(&String::from_utf8_lossy(&out.stderr))
+        );
     }
     Ok(out
         .stdout
@@ -315,4 +335,25 @@ pub fn to_8bit(a: &[i16], seed: u64) -> Vec<i8> {
             ((v as i32 + d + 128) >> 8).clamp(-128, 127) as i8
         })
         .collect()
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::summarize_errors;
+
+    #[test]
+    fn repeated_lines_are_shown_once() {
+        let mut t = String::new();
+        for _ in 0..40 {
+            t += "[av1 @ 0x1] Your platform doesn't support hardware accelerated AV1 decoding.\n";
+            t += "[av1 @ 0x1] Failed to get pixel format.\n";
+        }
+        assert_eq!(
+            summarize_errors(&t),
+            "[av1 @ 0x1] Your platform doesn't support hardware accelerated AV1 decoding.\n\
+             [av1 @ 0x1] Failed to get pixel format."
+        );
+        let many: String = (0..10).map(|i| format!("line {i}\n")).collect();
+        assert!(summarize_errors(&many).ends_with("line 5\n(and 4 more)"));
+    }
 }
