@@ -860,6 +860,11 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut o.audio_bits, 16, "16-bit");
                         ui.radio_value(&mut o.audio_bits, 8, "8-bit");
+                        ui.radio_value(&mut o.audio_bits, 5, "ADPCM").on_hover_text(
+                            "Compressed to 5 bits a sample: about as clean as 8-bit at under two-thirds of its size. \
+                             The player decodes it, which takes about 5–6% of the MEGA65's time for mono at 22 kHz \
+                             (11% stereo). Needs a player from Juggle65 0.1.6 on.",
+                        );
                         let mut stereo = o.audio_channels == 2;
                         ui.checkbox(&mut stereo, "Stereo");
                         o.audio_channels = if stereo { 2 } else { 1 };
@@ -983,7 +988,7 @@ impl App {
             }
         });
         if !self.written.is_empty() {
-            ui.label(RichText::new("On the MEGA65: copy the .JGL and .D81 to the SD card, then MOUNT the D81, DLOAD and RUN the player.").small().weak());
+            ui.label(RichText::new("On the MEGA65: copy the .JGL and .D81 to the SD card, then MOUNT the D81, DLOAD and RUN the player. Space pauses; any other key returns to BASIC.").small().weak());
         }
     }
 }

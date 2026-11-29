@@ -60,9 +60,11 @@ F_SID = 0x08
 F_CHECKSUM = 0x10
 F_NTSC = 0x20                   # player switches the display to NTSC (60 Hz)
 F_PAL = 0x40                    # player switches the display to PAL (50 Hz)
+F_ADPCM = 0x80                  # audio chunks hold block ADPCM (version 2; the Rust
+                                # encoder writes it, see rust/jgl/src/adpcm.rs)
 
 MAGIC = b"JUGL"
-VERSION = 1
+VERSION = 1                     # files with F_ADPCM are version 2
 CPU_HZ = 40_500_000
 
 # Header, little-endian, at these offsets (the player reads them directly):

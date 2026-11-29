@@ -94,7 +94,8 @@ enum Cmd {
         no_audio: bool,
         #[arg(long, default_value_t = 22050)]
         audio_rate: u32,
-        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(8..=16))]
+        /// Sound format: 16 or 8 (PCM), or 5 (block ADPCM: 5 bits a sample, played as 16-bit)
+        #[arg(long, default_value_t = 16, value_parser = parse_audio_bits)]
         audio_bits: u32,
         #[arg(long)]
         stereo: bool,
@@ -406,7 +407,7 @@ fn main() -> Result<()> {
         Cmd::Wav { file, output } => {
             let data = std::fs::read(&file)?;
             let Some(t) = jgl::refdec::audio_track(&data)? else {
-                bail!("{} has no PCM sound", file.display());
+                bail!("{} has no sampled sound", file.display());
             };
             let pcm: Vec<u8> = t
                 .samples
@@ -462,4 +463,12 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_audio_bits(v: &str) -> Result<u32, String> {
+    match v {
+        "16" | "8" | "5" => Ok(v.parse().unwrap()),
+        "adpcm" | "ADPCM" => Ok(5),
+        _ => Err("16, 8 or 5 (ADPCM)".into()),
+    }
 }

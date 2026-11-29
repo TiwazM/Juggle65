@@ -298,9 +298,10 @@ pub struct AudioTrack {
     pub samples: Vec<f32>,
 }
 
-/// The PCM sound of a file, None if it has none.  Audio chunks hold
-/// consecutive samples (stereo: the left block, then the right block);
-/// frame n starts at `frame_start_sample(n, rate, fps_num, fps_den)`.
+/// The sampled sound of a file, None if it has none.  Audio chunks hold
+/// consecutive samples (stereo: the left block, then the right block), as
+/// PCM or as ADPCM blocks; frame n starts at `frame_start_sample(n, rate,
+/// fps_num, fps_den)` (ADPCM: rounded down to a block of 8).
 pub fn audio_track(data: &[u8]) -> Result<Option<AudioTrack>> {
     let hdr = Header::unpack(&data[..SECTOR.min(data.len())])?;
     if hdr.flags & F_AUDIO == 0 || hdr.audio_rate == 0 {
@@ -315,6 +316,9 @@ pub fn audio_track(data: &[u8]) -> Result<Option<AudioTrack>> {
             b[i] as i8 as f32 / 128.0
         }
     };
+    let adpcm = hdr.flags & F_ADPCM != 0;
+    let mut st = [crate::adpcm::State::default(); 2];
+    let mut dec: [Vec<i16>; 2] = [Vec::new(), Vec::new()];
     let mut samples = Vec::new();
     let (mut s, end) = (SECTOR, (SECTOR + hdr.stream_len as usize).min(data.len()));
     while s + 3 <= end {
@@ -326,6 +330,18 @@ pub fn audio_track(data: &[u8]) -> Result<Option<AudioTrack>> {
         let body = &data[s + 3..s + 3 + ln];
         s += 3 + ln;
         match t {
+            CH_AUDIO if adpcm => {
+                let half = ln / channels;
+                for c in 0..channels {
+                    dec[c].clear();
+                    crate::adpcm::decode(&body[c * half..(c + 1) * half], &mut st[c], &mut dec[c]);
+                }
+                for i in 0..dec[0].len() {
+                    for c in 0..channels {
+                        samples.push(dec[c][i] as f32 / 32768.0);
+                    }
+                }
+            }
             CH_AUDIO => {
                 let n = ln / (bytes * channels);
                 let block = n * bytes;

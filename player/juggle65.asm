@@ -36,19 +36,46 @@
 !ifndef THROTTLE { THROTTLE = 0 }   ; emulate an SD card: 1/8 raster lines per sector (Xemu)
 !ifndef SDBENCH  { SDBENCH = 0 }    ; only stream the file: measure the SD path
 !ifndef NOLOOP   { NOLOOP = BENCH | VERIFY }
+!ifndef ADPBENCH { ADPBENCH = 0 }   ; time the ADPCM decoder (adb_* counters)
 !ifndef PROBE_N  { PROBE_N = 64 }
 !ifndef PROBE_K  { PROBE_K = 1000 }
 
 ; ------------------------------------------------------------------ memory map
-; bank 0  $0100 stack, $0400 Hyppo transfer page (setup only),
-;         $2001-$4FFF player, $5000-$57FF extents, $5800 header copy,
-;         $5900 partition table copy, $5E00 DMA jobs, $5F00 base page.
+; bank 0  $0100 stack, $2001-$41FF player, $4200 BASIC's machine state,
+;         $4300 BASIC's palettes 0-1, $4900-$4EFF ADPCM decoder,
+;         $4F00 Hyppo transfer page (setup only), $5000-$57FF extents,
+;         $5800 header copy, $5900 partition table copy, $5A00-$5D87 ADPCM
+;         tables and buffers, $5E00 DMA jobs, $5F00 base page.
 ;         Free for a SID tune: $0400-$1FFF, $6000-$CFFF, $E000-$FFF9.
-; attic $8000000 bench records, $8100000-$87FFFFF stream buffer (7 MB)
+; attic $8000000 bench records (up to $80BFFFF), $80C0000-$80FFFFF what
+;       playback overwrites (ROM, bank 1, colour RAM, bank 0 outside the
+;       player), put back for the return to BASIC; $8100000-$87FFFFF stream
+;       buffer (7 MB)
 ; bank 1  $10000 screen map A, $10800 screen map B, $12000 left/mono audio
 ;         ring, $18000 right audio ring
 ; bank 2-3  stream ring        bank 4  frame buffer A    bank 5  frame buffer B
-XFER        = $0400
+XFER        = $4f00
+SV          = $4200         ; BASIC's machine state (see save_state)
+SVPAL       = $4300         ; BASIC's palette banks 0 and 1 (2 x 768 bytes)
+SV_BANK     = $0c           ; attic $80C0000-: the saved memory (xfer_tab)
+ADP_CODE    = $4900         ; ADPCM decoder code (to $4EFF)
+ADP_DLO     = $5a00         ; ADPCM steps, low bytes: index shift*16 + code
+ADP_DHI     = $5b00         ; ... high bytes
+ADP_OUT     = $5c00         ; one decoded piece: 16 blocks of 8 16-bit samples
+ADP_IN      = $5d00         ; one compressed piece: 16 blocks of 5 bytes
+ADP_ST      = $5d50         ; s1, s2 of the left (+0) and right (+4) channel
+ad_in       = $5d58         ; 2  compressed bytes per channel in this chunk
+ad_left     = $5d5a         ; 2  ... still to decode
+ad_pos      = $5d5c         ; 2  ring write offset of this channel
+ad_end      = $5d5e         ; 2  the left channel's, for awp
+ad_len      = $5d60         ; 1  bytes in this piece
+ad_ch       = $5d61         ; 1
+ad_base     = $5d62         ; 1  ring page: >AUD_L or >AUD_R
+ad_room     = $5d63         ; 1
+ad_rest     = $5d64         ; 1
+adb_slot    = $5d66         ; 1  (ADPBENCH)
+adb_t1      = $5d68         ; 2
+adb         = $5d70         ; 24 three timing slots (see adb_start)
 EXTENTS     = $5000
 MAX_EXT     = 255
 HDR         = $5800
@@ -98,6 +125,7 @@ F_SID       = $08
 F_CHECKSUM  = $10
 F_NTSC      = $20
 F_PAL       = $40
+F_ADPCM     = $80
 
 ; DMA job templates: 21 bytes each, same layout, in page JOBS
 J_SRCMB     = 2
@@ -117,6 +145,8 @@ JT_ATTIC    = 105           ; base page -> attic RAM (bench records)
 JT_CLR      = 126           ; fills from setup code
 JT_SDA      = 147           ; SD sector buffer -> attic buffer
 JT_PUMP     = 168           ; attic buffer -> ring
+JT_XFER     = 189           ; machine state <-> attic (xfer)
+JT_ADP      = 210           ; decoded ADPCM piece -> audio ring
 
 ; ------------------------------------------------------------ base page ($5F00)
 rp          = $00   ; 4  stream ring read pointer (28-bit flat)
@@ -207,6 +237,15 @@ bufsel      = $ca   ; 1  original $D689 bit 7
 retries     = $cb   ; 1
 arem        = $cc   ; 2  audio chunk bytes left (per channel)
 ipal        = $ce   ; 1  interrupt scratch for the palette switch
+inp         = $c7   ; 2  ADPCM: = ADP_IN, for lda (inp),z
+ad_sh       = $70   ; 1  ADPCM: shift of this block, x 16
+ad_cb       = $bf   ; 1  ADPCM: the code byte
+ad_zend     = $cf   ; 1  ADPCM: Z at the end of this block
+ad_p        = tmp   ; 2  ADPCM: the newer of the two previous samples ...
+ad_q        = tmp+2 ; 2  ... and the older (the roles swap every sample)
+ad_t        = tmp2  ; 2  ADPCM scratch
+ad_u        = tmp2+2 ; 2
+ad_w        = n     ; 2  ADPCM: s1 + step
 zero_jobs   = $e2   ; 1  bench: DMA jobs started with count 0
 zero_tmpl   = $e3   ; 1
 b_rec       = $d0   ; 16 bench record: CIA at start, CIA at ready, vbl, shown, stalls, sectors, data-wait polls
@@ -267,12 +306,17 @@ PROBES      = JOBS+$f0      ; 8  bench, CIA ticks: 64000 B chip->attic, 125 SD->
 entry:
     sei
     cld
+    tsx                     ; BASIC's stack: the way back
+    stx sv_sp
+    tsy
+    sty sv_sph
     lda #0
     tab
     lda #$47                ; MEGA65 I/O personality
     sta $d02f
     lda #$53
     sta $d02f
+    jsr save_state
     lda #65                 ; 40.5 MHz
     sta $00
     lda #>BP
@@ -350,6 +394,8 @@ locate_file:
     bpl -
     lda HDR+4
     cmp #1
+    beq +
+    cmp #2                  ; version 2: ADPCM sound
     beq +
 .badhdr:
     lda #4
@@ -842,6 +888,8 @@ setup_error:
     tsb $d030
     lda #0
     tab
+print_error:                ; B = 0 and the KERNAL mapped (BASIC's SYS map)
+    ldz #0
     ldx #0
 -   lda errmsg_head,x
     beq +
@@ -887,7 +935,15 @@ takeover:
     beq +
     sta $d610
     bra -
-+   lda #$02                ; write-enable banks 2-3 (the C65 ROM area)
++   lda #0                  ; DMA lists live in page JOBS of bank 0
+    sta $d702
+    sta $d704
+    lda #>JOBS
+    sta $d701
+    lda #1
+    tsb $d703               ; F018B
+    jsr save_memory         ; what playback will overwrite -> attic RAM
+    lda #$02                ; write-enable banks 2-3 (the C65 ROM area)
     sta $d641
     clv
     lda #>BP
@@ -915,13 +971,11 @@ takeover:
     sta $dd05
     lda #$11
     sta $dd0e
-    lda #0                  ; DMA lists live in page JOBS of bank 0
+    lda #0                  ; DMA lists again (a Hyppo trap may have moved them)
     sta $d702
     sta $d704
     lda #>JOBS
     sta $d701
-    lda #1
-    tsb $d703               ; F018B
     lda $d710               ; no badline emulation
     and #$fe
     sta $d710
@@ -994,7 +1048,9 @@ video_init:
     sta $d031
     lda #$80                ; now freeze the VIC-IV registers
     trb $d05d
-    lda #$47                ; CHR16 + full-colour chars + VFAST
+    lda $d054               ; CHR16 + full-colour chars + VFAST, keeping the
+    and #$28                ; user's CRT emulation (PALEMU, bit 5) and
+    ora #$47                ; smoothing (SMTH, bit 3)
     sta $d054
     lda #80                 ; 80 bytes of screen map a row
     sta $d058
@@ -1143,6 +1199,7 @@ clear_buffers:
 !zone audio
 audio_init:
     lda #0
+    sta aud_adp
     sta sync_on
     sta $d720
     sta $d730
@@ -1157,6 +1214,14 @@ audio_init:
     lda H_FLAGS
     and #F_STEREO
     sta stereo
+    lda H_FLAGS
+    and #F_ADPCM
+    sta aud_adp
+    ldx #7                  ; ADPCM channels start from silence
+    lda #0
+-   sta ADP_ST,x
+    dex
+    bpl -
     lda H_FREQ
     sta aud_freq
     lda H_FREQ+1
@@ -1805,7 +1870,9 @@ wait_avail:
     inw b_rec+12            ; data-wait polls during this frame
 }
     jsr poll_once
-    jmp wait_avail
+    bit quit
+    bpl wait_avail
+    jmp stop
 +   rts
 
 poll_once:
@@ -1814,18 +1881,50 @@ poll_once:
     +SDPOLL
     lda #0
     sta pidle
-    lda $d610               ; a key stops playback
+    lda $d610               ; keys: Space pauses, any other stops playback
     beq +
     sta $d610
+    cmp #$20
+    beq toggle_pause
     lda #$80
     sta quit
 +   rts
+
+toggle_pause:               ; the clock, the picture and the sound wait together
+    sei
+    lda upause
+    eor #$80
+    sta upause
+    bmi .on
+    lda aud_run             ; resume (unless a stall still holds the sound)
+    cmp #$80
+    bne +
+    jsr audio_freq_on       ; (the sound sync refines it at the next vblank)
++   lda sid_on
+    beq +
+    lda #$0f                ; a SID tune: volume back (a tune that sets its
+    sta $d418               ; filters only now and then keeps them off until then)
++   cli
+    rts
+.on:
+    lda aud_run
+    cmp #$80
+    bne +
+    jsr audio_freq_off
++   lda sid_on
+    beq +
+    lda #0
+    sta $d418
++   cli
+    rts
 
 ; =============================================================================
 ; main loop
 ; =============================================================================
 !zone play
 play:
+    lda #0
+    sta upause
     jsr stream_reset
     lda #0
     sta frame_ready
@@ -2005,16 +2104,22 @@ wait_flip:
     rts
 +
 -   jsr poll_once
+    bit quit                ; (paused, the flip would never come)
+    bmi +
     lda frame_ready
     bne -
     rts
++   jmp stop
 
 ; =============================================================================
 ; chunk handlers
 ; =============================================================================
 !zone handlers
 do_audio:
-    lda clen
+    bit aud_adp
+    bpl +
+    jmp do_adpcm
++   lda clen
     sta achunk
     lda clen+1
     sta achunk+1
@@ -2114,6 +2219,57 @@ do_audio:
     ora arem+1
     bne .piece
     rts
+
+!if ADPBENCH {
+; time with CIA 2 timer A (counts down).  X = slot: 0 do_adpcm, 8 ad_decode,
+; 16 SD polls; slot = start (2), CIA ticks (4), calls (2) at adb + X
+adb_start:
+    phy
+    stx adb_slot
+    +TICKS
+    ldy adb_slot
+    sta adb,y
+    txa
+    sta adb+1,y
+    ply
+    rts
+adb_stop:
+    phy
+    stx adb_slot
+    +TICKS
+    sta adb_t1
+    stx adb_t1+1
+    ldy adb_slot
+    sec
+    lda adb,y
+    sbc adb_t1
+    sta adb_t1
+    lda adb+1,y
+    sbc adb_t1+1
+    sta adb_t1+1
+    clc
+    lda adb+2,y
+    adc adb_t1
+    sta adb+2,y
+    lda adb+3,y
+    adc adb_t1+1
+    sta adb+3,y
+    lda adb+4,y
+    adc #0
+    sta adb+4,y
+    lda adb+5,y
+    adc #0
+    sta adb+5,y
+    clc
+    lda adb+6,y
+    adc #1
+    sta adb+6,y
+    lda adb+7,y
+    adc #0
+    sta adb+7,y
+    ply
+    rts
+}
 
 do_palette:
     ; MAPEDPAL = the hidden bank (already), copy 768 bytes to $FFD3100
@@ -2254,7 +2410,10 @@ do_end:
 !if NOLOOP {
     lda #$a5
     sta done
--   jmp -
+-   lda $d610               ; (test builds wait here; a key returns to BASIC)
+    beq -
+    sta $d610
+    jmp stop
 } else {
     sei
     lda #0
@@ -2267,12 +2426,9 @@ do_end:
 }
 
 stop:
-    sei
-    jsr audio_stop
     lda #0
-    sta $d01a
-    sta $d418               ; SID volume
-    jmp text_screen
+    sta errcode
+    jmp exit_basic
 
 ; =============================================================================
 ; ring_copy: dn bytes from rp to the destination already set in template X,
@@ -2616,6 +2772,8 @@ irq:
     lda $dc0d
     and #$01
     beq .out
+    bit upause
+    bmi .out
     jsr sid_play
 .out:
     pla
@@ -2631,6 +2789,9 @@ vblank:
     inw vbl
     bit playing
     bmi +
+    rts
++   bit upause              ; paused: everything waits
+    bpl +
     rts
 +   ; itmp = clock + vb_cyc
     clc
@@ -3162,8 +3323,12 @@ bench_record:
     lda b_ptr+2
     sta JOBS+J_DST+2,x
 !ifndef NOATTIC {
+    lda b_ptr+2             ; (they stop below the saved machine state)
+    cmp #SV_BANK
+    bcs +
     lda #JT_ATTIC
     sta $d705
++
 }
     clc
     lda b_ptr
@@ -3181,30 +3346,12 @@ bench_record:
 }
 
 ; =============================================================================
-; errors after the takeover: a text screen
+; errors after the takeover: back to BASIC with the message
 ; =============================================================================
 !zone fatal
 fatal:
     sta errcode
-    sei
-    jsr audio_stop
-text_screen:
-    jsr text_init
-    lda #<msg_stop
-    ldx #>msg_stop
-    ldy #12
-    jsr print
-    lda errcode
-    beq +
-    lda #<msg_err
-    ldx #>msg_err
-    ldy #14
-    jsr print
-    lda errcode
-    ora #$30
-    sta (ptr),y
-+
--   jmp -
+    jmp exit_basic
 
 text_init:                  ; VIC-II style 40x25 text at $0400, white on black
     lda #0
@@ -3213,8 +3360,10 @@ text_init:                  ; VIC-II style 40x25 text at $0400, white on black
     sta $d711
     lda #$80                ; hot registers back on
     tsb $d05d
-    lda #0
+    lda $d054               ; (keeping CRT emulation and smoothing)
+    and #$28
     sta $d054
+    lda #0
     sta $d031
     lda #$1b
     sta $d011
@@ -3618,10 +3767,424 @@ sync_tick:                  ; in the vblank interrupt, where the clock moves
 .out:
     rts
 
+aud_adp:    !byte 0         ; bit 7: the sound is ADPCM
 sync_on:    !byte 0         ; bit 7: the file has sound
 sync_bpv:   !32 0           ; sound bytes per vblank, 16.16
 sync_exp:   !32 0           ; where the sound should be, 16.16 bytes into the ring
 sync_lim:   !word 0         ; largest change of the rate register
+
+; =============================================================================
+; back to BASIC.  At the start the player notes what BASIC's machine looks
+; like (save_state: stack, CPU port, VIC, DMA and audio settings, the KERNAL's
+; interrupt sources) and copies what playback will overwrite to attic RAM
+; (save_memory: the ROM in banks 2-3, bank 1, colour RAM, bank 0 outside the
+; player, palette banks 0-1).  exit_basic puts it all back, write-protects the
+; ROM again and returns through BASIC's SYS, which restores its memory map.
+; =============================================================================
+!zone back
+sv_vic      = SV            ; $D000-$D07F as BASIC had them
+sv_sp       = SV+$80
+sv_sph      = SV+$81
+sv_01       = SV+$82
+sv_d703     = SV+$83
+sv_d710     = SV+$84
+sv_d711     = SV+$85
+sv_d71c     = SV+$86        ; 4
+sv_dc0e     = SV+$8a
+sv_dd0e     = SV+$8b
+sv_cia1m    = SV+$8c        ; interrupt sources the KERNAL had on
+sv_cia2m    = SV+$8d
+sv_rline    = SV+$8e        ; 2: the KERNAL's raster interrupt line (lo, bit 8 in bit 7)
+sv_map_ok   = SV+$90        ; bit 7: $011C holds the SYS memory map (known KERNAL)
+upause      = SV+$91        ; bit 7: paused (Space)
+sv_d701     = SV+$92        ; BASIC's DMA list address
+sv_d702     = SV+$93
+sv_d704     = SV+$94
+
+
+save_state:                 ; at entry: BASIC, the KERNAL and its interrupts are intact
+    lda $01
+    sta sv_01
+    ldx #$7f
+-   lda $d000,x
+    sta sv_vic,x
+    dex
+    bpl -
+    lda $d703
+    sta sv_d703
+    lda $d701
+    sta sv_d701
+    lda $d702
+    sta sv_d702
+    lda $d704
+    sta sv_d704
+    lda $d710
+    sta sv_d710
+    lda $d711
+    sta sv_d711
+    ldx #3
+-   lda $d71c,x
+    sta sv_d71c,x
+    dex
+    bpl -
+    lda $dc0e
+    sta sv_dc0e
+    lda $dd0e
+    sta sv_dd0e
+    ; the KERNAL's SYS trampoline (in RAM at $0380-$03D2) records the memory
+    ; map it sets for the call at $011C; recognise it before relying on that
+    lda #0
+    sta sv_map_ok
+    ldx #11
+-   lda $0386,x
+    cmp .tramp,x
+    bne .unknown
+    dex
+    bpl -
+    ldx sv_sp               ; and the call returns into it
+    lda $0101,x
+    cmp #$9c
+    bne .unknown
+    lda $0102,x
+    cmp #$03
+    bne .unknown
+    lda #$80
+    sta sv_map_ok
+.unknown:
+    ; the raster line of the KERNAL's interrupt: where the flag comes up; a
+    ; second frame lets running CIA timers show which interrupts are enabled
+    lda #254                ; (if none shows: line 254, there in PAL and NTSC)
+    sta sv_rline
+    lda #0
+    sta sv_rline+1
+    sta sv_cia1m
+    sta sv_cia2m
+    lda $dc0d
+    lda $dd0d
+    lda #$ff
+    sta $d019
+    jsr wait_rflag
+    bcs +
+    lda $d012
+    sta sv_rline
+    lda $d011
+    and #$80
+    sta sv_rline+1
+    lda #$ff
+    sta $d019
+    jsr wait_rflag
++   lda $dc0d               ; IR (bit 7): an enabled source fired
+    bpl +
+    and #$1f
+    sta sv_cia1m
++   lda $dd0d
+    bpl +
+    and #$1f
+    sta sv_cia2m
++   rts
+.tramp:     !byte $42, $42, $8d, $1c, $01, $60   ; $0386: stq $011c / rts
+            !byte $42, $42, $ad, $1c, $01, $5c   ; $038c: ldq $011c / map
+
+wait_rflag:                 ; C clear when the raster flag came up within ~3 frames
+    lda #0
+    sta .n
+    sta .n+1
+    lda #$03
+    sta .n+2
+-   lda $d019
+    lsr
+    bcs +
+    dec .n
+    bne -
+    dec .n+1
+    bne -
+    dec .n+2
+    bne -
+    sec
+    rts
++   clc
+    rts
+.n:         !byte 0, 0, 0
+
+save_memory:                ; (takeover: MAP off, I/O on, DMA lists set up)
+    ldx #0
+-   clc
+    jsr xfer
+    txa
+    clc
+    adc #10
+    tax
+    cpx #XFER_N * 10
+    bne -
+    ldx #0                  ; palette banks 0 and 1 (BASIC may show either)
+-   lda $d070
+    and #$3f
+    sta $d070               ; edit bank 0
+    lda $d100,x
+    sta SVPAL,x
+    lda $d200,x
+    sta SVPAL+$100,x
+    lda $d300,x
+    sta SVPAL+$200,x
+    lda #$40
+    tsb $d070               ; edit bank 1
+    lda $d100,x
+    sta SVPAL+$300,x
+    lda $d200,x
+    sta SVPAL+$400,x
+    lda $d300,x
+    sta SVPAL+$500,x
+    inx
+    bne -
+    lda sv_vic+$70
+    sta $d070
+    rts
+
+; xfer: one block between the machine and attic RAM.  X = xfer_tab entry
+; (offset), C clear: machine -> attic, C set: back.  X is kept.
+xfer:
+    jsr xfer_prep
+    lda #JT_XFER
+    sta $d705
+    rts
+xfer_prep:
+    bcs .back
+    lda xfer_tab,x
+    sta JOBS+JT_XFER+J_SRC
+    lda xfer_tab+1,x
+    sta JOBS+JT_XFER+J_SRC+1
+    lda xfer_tab+2,x
+    sta JOBS+JT_XFER+J_SRC+2
+    lda xfer_tab+3,x
+    sta JOBS+JT_XFER+J_SRCMB
+    lda xfer_tab+4,x
+    sta JOBS+JT_XFER+J_DST
+    lda xfer_tab+5,x
+    sta JOBS+JT_XFER+J_DST+1
+    lda xfer_tab+6,x
+    sta JOBS+JT_XFER+J_DST+2
+    lda #$80
+    sta JOBS+JT_XFER+J_DSTMB
+    bra .cnt
+.back:
+    lda xfer_tab+4,x
+    sta JOBS+JT_XFER+J_SRC
+    lda xfer_tab+5,x
+    sta JOBS+JT_XFER+J_SRC+1
+    lda xfer_tab+6,x
+    sta JOBS+JT_XFER+J_SRC+2
+    lda #$80
+    sta JOBS+JT_XFER+J_SRCMB
+    lda xfer_tab,x
+    sta JOBS+JT_XFER+J_DST
+    lda xfer_tab+1,x
+    sta JOBS+JT_XFER+J_DST+1
+    lda xfer_tab+2,x
+    sta JOBS+JT_XFER+J_DST+2
+    lda xfer_tab+3,x
+    sta JOBS+JT_XFER+J_DSTMB
+.cnt:
+    lda xfer_tab+8,x
+    sta JOBS+JT_XFER+J_CNT
+    lda xfer_tab+9,x
+    sta JOBS+JT_XFER+J_CNT+1
+    rts
+
+; machine address (lo, hi, bank, MB), attic address in MB $80 (lo, hi, bank),
+; a spare byte, count (0 = 64 KB)
+xfer_tab:
+    !byte $00, $00, $02, $00,  $00, $00, SV_BANK+0, 0,  $00, $00   ; ROM, bank 2
+    !byte $00, $00, $03, $00,  $00, $00, SV_BANK+1, 0,  $00, $00   ; ROM, bank 3
+    !byte $00, $00, $01, $00,  $00, $00, SV_BANK+2, 0,  $00, $e0   ; bank 1 $0000-$DFFF
+    !byte $00, $00, $08, $ff,  $00, $00, SV_BANK+3, 0,  $00, $08   ; colour RAM, 2 KB
+    !byte $00, $60, $00, $00,  $00, $28, SV_BANK+3, 0,  $00, $a0   ; bank 0 $6000-$FFFF
+XB0LO = * - xfer_tab
+    !byte $00, $00, $00, $00,  $00, $08, SV_BANK+3, 0,  $00, $20   ; bank 0 $0000-$1FFF
+XFER_N = (* - xfer_tab) / 10
+
+exit_basic:                 ; from anywhere in playback: the stack is BASIC's again at the end
+    sei
+    lda #>BP
+    tab
+    ldz #0
+    jsr audio_stop          ; sound off
+    jsr audio_freq_off
+    lda #0
+    sta $d418
+    sta $d438
+    sta $d01a               ; our interrupts off
+    lda #$ff
+    sta $d019
+    lda #$7f
+    sta $dc0d
+    sta $dd0d
+    lda $dc0d
+    lda $dd0d
+    lda sv_dc0e             ; CIA timers as they were (stopped / running)
+    and #$ef
+    sta $dc0e
+    lda sv_dd0e
+    and #$ef
+    sta $dd0e
+    ldx #0                  ; let a sector read finish
+    ldy #0
+-   lda $d680
+    and #$03
+    beq +
+    dex
+    bne -
+    dey
+    bne -
++   lda #$80
+    trb $d689
+    lda bufsel
+    tsb $d689
+    ldx #0                  ; memory back, all but bank 0's low 8 KB (it holds the stack)
+-   sec
+    jsr xfer
+    txa
+    clc
+    adc #10
+    tax
+    cpx #XB0LO
+    bne -
+    ldx #0                  ; palette banks 0 and 1
+-   lda $d070
+    and #$3f
+    sta $d070
+    lda SVPAL,x
+    sta $d100,x
+    lda SVPAL+$100,x
+    sta $d200,x
+    lda SVPAL+$200,x
+    sta $d300,x
+    lda #$40
+    tsb $d070
+    lda SVPAL+$300,x
+    sta $d100,x
+    lda SVPAL+$400,x
+    sta $d200,x
+    lda SVPAL+$500,x
+    sta $d300,x
+    inx
+    bne -
+    lda #$00                ; ROM write protection back on (Hyppo memory trap)
+    sta $d641
+    clv
+    lda sv_d711             ; audio DMA and mixer settings
+    sta $d711
+    ldx #3
+-   lda sv_d71c,x
+    sta $d71c,x
+    dex
+    bpl -
+    lda sv_d710
+    sta $d710
+    lda #1                  ; the DMA list format BASIC used
+    trb $d703
+    lda sv_d703
+    and #1
+    tsb $d703
+    jsr vic_restore
+-   lda $d610               ; keys typed during playback are not for BASIC
+    beq +
+    sta $d610
+    bra -
++   ; bank 0's low 8 KB (zero page, stack, KERNAL and BASIC variables, or a SID
+    ; tune's code): no stack use from here until the stack pointer is BASIC's
+    lda #0                  ; (the Hyppo trap may have moved the DMA list)
+    sta $d702
+    sta $d704
+    lda #>JOBS
+    sta $d701
+    ldx #XB0LO
+    sec
+    jsr xfer_prep
+    lda #JT_XFER
+    sta $d705
+    lda sv_d701             ; BASIC's DMA list address back
+    sta $d701
+    lda sv_d702
+    sta $d702
+    lda sv_d704
+    sta $d704
+    ldx sv_sp
+    txs
+    ldy sv_sph
+    tys
+    lda #0
+    tab
+    ldz #0
+    lda sv_01
+    sta $01
+    bit sv_map_ok           ; BASIC's SYS memory map (KERNAL visible), when known
+    bpl +
+    ldq $011c
+    map
+    eom
+    ldz #0
++   lda sv_vic+$30
+    sta $d030
+    ; the KERNAL's interrupts as they were
+    lda sv_rline
+    sta $d012
+    lda $d011
+    and #$7f
+    ora sv_rline+1
+    sta $d011
+    lda sv_cia1m
+    beq +
+    ora #$80
+    sta $dc0d
++   lda sv_cia2m
+    beq +
+    ora #$80
+    sta $dd0d
++   lda $dc0d
+    lda $dd0d
+    lda #$ff                ; return just after the raster interrupt's line, so
+    sta $d019               ; nothing interrupts before BASIC's map is back
+    jsr wait_rflag
+    lda #$ff
+    sta $d019
+    lda sv_vic+$1a
+    sta $d01a
+    lda BP+errcode
+    beq +
+    bit sv_map_ok
+    bpl +
+    jmp print_error         ; prints through the KERNAL, then cli / rts
++   cli
+    rts
+
+vic_restore:
+    lda #$80                ; hot registers: VIC-II/III writes re-derive the layout
+    tsb $d05d
+    lda sv_vic+$31
+    sta $d031
+    lda sv_vic+$16
+    sta $d016
+    lda sv_vic+$18
+    sta $d018
+    lda sv_vic+$11
+    and #$7f
+    ora sv_rline+1
+    sta $d011
+    lda #$80                ; then the VIC-IV registers exactly as they were
+    trb $d05d
+    ldx #0
+-   ldy .regs,x
+    bmi +
+    lda sv_vic,y
+    sta $d000,y
+    inx
+    bra -
++   lda sv_vic+$5d
+    sta $d05d
+    rts
+.regs:      !byte $15, $20, $21, $48, $49, $4a, $4b, $4c, $4d, $4e, $4f, $54
+            !byte $58, $59, $5a, $5b, $5c, $5e, $60, $61, $62, $63, $64, $65
+            !byte $68, $69, $6a, $6f, $70, $ff
 
 ; =============================================================================
 ; data
@@ -3636,21 +4199,472 @@ em0:        !pet "error", 0
 em1:        !pet "bad file name", 0
 em2:        !pet "video file not found in this directory", 0
 em3:        !pet "cannot read the video file", 0
-em4:        !pet "not a juggle65 version 1 file", 0
+em4:        !pet "not a juggle65 file, or too new for this player", 0
 em5:        !pet "cannot locate the file on the sd card", 0
 em6:        !pet "file too fragmented (copy it again)", 0
 em7:        !pet "sd card read error", 0
 em8:        !pet "file shorter than its header says", 0
 
-msg_stop:   !scr "juggle65 stopped. press reset.", 0
-msg_err:    !scr "error ", 0
 
             !align 255, 0
 fname:      !text "VIDEO.JGL", 0
             !fill 64 - (* - fname), 0
 
 end_of_code:
+!if end_of_code > SV { !error "player code runs into the saved state at SV" }
 !if end_of_code > EXTENTS { !error "player code overlaps the extent table" }
+
+; =============================================================================
+; ADPCM sound (format version 2, F_ADPCM): blocks of 8 samples in 5 bytes.
+; Byte 0: shift (bits 7-4), predictor (bits 2-0); bytes 1-4: eight 4-bit codes,
+; high nybble first.  sample = predict(s1, s2) + (code - 8) << shift, all in
+; 16 bits with wrap-around (rust/jgl/src/adpcm.rs is the reference).  Each
+; chunk holds whole blocks of the left (or only) channel, then as many of the
+; right.  Decoded in pieces of up to 16 blocks: the DMA stages a piece in
+; ADP_IN, the CPU decodes it into ADP_OUT, the DMA copies that into the
+; 16-bit audio ring.
+; =============================================================================
+* = ADP_CODE
+!zone adpcm
+do_adpcm:
+!if ADPBENCH {
+    ldx #0
+    jsr adb_start
+}
+    lda #<ADP_IN
+    sta inp
+    lda #>ADP_IN
+    sta inp+1
+    lda clen                ; compressed bytes per channel
+    sta ad_in
+    lda clen+1
+    sta ad_in+1
+    lda stereo
+    beq +
+    lsr ad_in+1
+    ror ad_in
++   lda #>AUD_L
+    sta ad_base
+    ldx #0
+    jsr ad_chan
+    lda ad_pos              ; where the left channel ends is the new awp
+    sta ad_end
+    lda ad_pos+1
+    sta ad_end+1
+    lda stereo
+    beq +
+    lda #>AUD_R
+    sta ad_base
+    ldx #4
+    jsr ad_chan
++   lda ad_end
+    sta awp
+    lda ad_end+1
+    sta awp+1
+!if ADPBENCH {
+    ldx #0
+    jmp adb_stop
+} else {
+    rts
+}
+
+ad_chan:                    ; X = state offset (0 left, 4 right), ad_base = ring
+    stx ad_ch
+    lda ad_in
+    sta ad_left
+    lda ad_in+1
+    sta ad_left+1
+    lda awp
+    sta ad_pos
+    lda awp+1
+    sta ad_pos+1
+    lda ADP_ST,x
+    sta ad_p
+    lda ADP_ST+1,x
+    sta ad_p+1
+    lda ADP_ST+2,x
+    sta ad_q
+    lda ADP_ST+3,x
+    sta ad_q+1
+.piece:
+    lda ad_left             ; ad_len = min(ad_left, 80)
+    ora ad_left+1
+    beq .done
+    lda ad_left+1
+    bne .full
+    lda ad_left
+    cmp #80
+    bcc +
+.full:
+    lda #80
++   sta ad_len
+    sec
+    lda ad_left
+    sbc ad_len
+    sta ad_left
+    lda ad_left+1
+    sbc #0
+    sta ad_left+1
+    lda #<ADP_IN            ; stage the piece
+    sta JOBS+JT_COPY+J_DST
+    lda #>ADP_IN
+    sta JOBS+JT_COPY+J_DST+1
+    lda #0
+    sta JOBS+JT_COPY+J_DST+2
+    sta dn+1
+    lda ad_len
+    sta dn
+    ldx #JT_COPY
+    jsr ring_copy
+!if ADPBENCH {
+    ldx #8
+    jsr adb_start
+    jsr ad_decode
+    ldx #8
+    jsr adb_stop
+} else {
+    jsr ad_decode
+}
+    jsr ad_out
+!if ADPBENCH {
+    ldx #16
+    jsr adb_start
+    +SDPOLL
+    ldx #16
+    jsr adb_stop
+} else {
+    +SDPOLL
+}
+    bra .piece
+.done:
+    ldx ad_ch
+    lda ad_p
+    sta ADP_ST,x
+    lda ad_p+1
+    sta ADP_ST+1,x
+    lda ad_q
+    sta ADP_ST+2,x
+    lda ad_q+1
+    sta ADP_ST+3,x
+    rts
+
+; --- ADP_OUT (Y bytes, 0 = 256) -> ring at ad_pos, wrapping; advances ad_pos
+ad_out:
+    lda #<ADP_OUT
+    sta JOBS+JT_ADP+J_SRC
+    sty JOBS+JT_ADP+J_CNT
+    lda #0
+    cpy #0
+    bne +
+    lda #1
++   sta JOBS+JT_ADP+J_CNT+1
+    sec                     ; room to the ring end (a multiple of 16)
+    lda #<AUD_BYTES
+    sbc ad_pos
+    sta ad_room
+    lda #>AUD_BYTES
+    sbc ad_pos+1
+    bne .one                ; 256 or more: room for any piece
+    lda JOBS+JT_ADP+J_CNT+1
+    bne .two
+    lda ad_room
+    cmp JOBS+JT_ADP+J_CNT
+    bcs .one
+.two:
+    sec
+    lda JOBS+JT_ADP+J_CNT
+    sbc ad_room
+    sta ad_rest             ; what goes to the ring start
+    lda ad_room
+    sta JOBS+JT_ADP+J_CNT
+    lda #0
+    sta JOBS+JT_ADP+J_CNT+1
+    jsr .go
+    lda ad_room
+    sta JOBS+JT_ADP+J_SRC
+    lda ad_rest
+    sta JOBS+JT_ADP+J_CNT
+    lda #0
+    sta ad_pos
+    sta ad_pos+1
+    jsr .go
+    lda ad_rest
+    sta ad_pos
+    rts
+.one:
+    jsr .go
+    clc
+    lda ad_pos
+    adc JOBS+JT_ADP+J_CNT
+    sta ad_pos
+    lda ad_pos+1
+    adc JOBS+JT_ADP+J_CNT+1
+    cmp #>AUD_BYTES
+    bcc +
+    lda #0                  ; exactly at the end: back to the start
++   sta ad_pos+1
+    rts
+.go:
+    lda ad_pos
+    sta JOBS+JT_ADP+J_DST
+    clc
+    lda ad_pos+1
+    adc ad_base
+    sta JOBS+JT_ADP+J_DST+1
+    lda #JT_ADP
+    sta $d705
+    rts
+
+; --- decode ad_len bytes (whole blocks) from ADP_IN into ADP_OUT; Y = bytes out
+ad_decode:
+    ldy #0
+    ldz #0
+ad_blk:
+    lda (inp),z             ; header
+    inz
+    tax
+    and #$f0
+    sta ad_sh
+    tza                     ; the block's codes end 4 bytes on
+    clc
+    adc #4
+    sta ad_zend
+    txa
+    and #7
+    asl
+    tax
+    jmp (ad_ptab,x)
+ad_next:
+    cpz ad_len
+    bcc ad_blk
+    ldz #0                  ; (the stream reader's lda [rp],z needs Z = 0)
+    rts
+
+ad_ptab:    !word ad_p0, ad_p1, ad_p2, ad_p3, ad_p4, ad_p5, ad_p6, ad_p7
+
+; v = A (low byte, carry clear or set as needed) ... these macros finish a
+; sample: .d and the output get the low byte from A, then the high byte
+; from ad_t+1 + ad_w+1 with the carry
+!macro AD_HI .d {
+    sta .d
+    sta ADP_OUT,y
+    iny
+    lda ad_t+1
+    adc ad_w+1
+    sta .d+1
+    sta ADP_OUT,y
+    iny
+}
+
+; ad_w = s1 + step (frees X)
+!macro AD_W .s1 {
+    clc
+    lda ADP_DLO,x
+    adc .s1
+    sta ad_w
+    lda ADP_DHI,x
+    adc .s1+1
+    sta ad_w+1
+}
+
+; X = d lo, A = d hi (d = s1 - s2)
+!macro AD_D .s1, .s2 {
+    sec
+    lda .s1
+    sbc .s2
+    tax
+    lda .s1+1
+    sbc .s2+1
+}
+
+; one sample with predictor .p from s1 = .s1, s2 = .s2; the result replaces .s2.
+; X = shift*16 + code.  d = s1 - s2, shifts are arithmetic:
+; 0: 0  1: s1  2: s1+d  3: s1+d/2  4: s1+d/4  5: s1+d/2+d/4  6: s1-s1/8
+; 7: s1+d/2-s2/8.  (Memory accesses cost 3-6 cycles, register ones 1.)
+!macro AD_PRED .p, .s1, .s2 {
+!if .p = 0 {
+    lda ADP_DLO,x
+    sta .s2
+    sta ADP_OUT,y
+    iny
+    lda ADP_DHI,x
+    sta .s2+1
+    sta ADP_OUT,y
+    iny
+}
+!if .p = 1 {
+    clc
+    lda ADP_DLO,x
+    adc .s1
+    sta .s2
+    sta ADP_OUT,y
+    iny
+    lda ADP_DHI,x
+    adc .s1+1
+    sta .s2+1
+    sta ADP_OUT,y
+    iny
+}
+!if .p = 2 {
+    +AD_W .s1
+    +AD_D .s1, .s2
+    sta ad_t+1
+    txa
+    clc
+    adc ad_w
+    +AD_HI .s2
+}
+!if .p = 3 {
+    +AD_W .s1
+    +AD_D .s1, .s2
+    asr                     ; d / 2
+    sta ad_t+1
+    txa
+    ror
+    clc
+    adc ad_w
+    +AD_HI .s2
+}
+!if .p = 4 {
+    +AD_W .s1
+    +AD_D .s1, .s2
+    asr                     ; d / 4
+    sta ad_t+1
+    txa
+    ror
+    tax
+    asr ad_t+1
+    txa
+    ror
+    clc
+    adc ad_w
+    +AD_HI .s2
+}
+!if .p = 5 {
+    +AD_W .s1
+    +AD_D .s1, .s2
+    asr                     ; t = d / 2
+    sta ad_u+1
+    txa
+    ror
+    sta ad_u
+    lda ad_u+1              ; d / 4
+    asr
+    sta ad_t+1
+    lda ad_u
+    ror
+    clc                     ; + t
+    adc ad_u
+    sta ad_u
+    lda ad_t+1
+    adc ad_u+1
+    sta ad_t+1
+    clc                     ; + s1 + step
+    lda ad_u
+    adc ad_w
+    +AD_HI .s2
+}
+!if .p = 6 {
+    +AD_W .s1
+    lda .s1                 ; s1 / 8
+    sta ad_t
+    lda .s1+1
+    asr
+    ror ad_t
+    asr
+    ror ad_t
+    asr
+    ror ad_t
+    sta ad_t+1
+    sec                     ; s1 + step - s1 / 8
+    lda ad_w
+    sbc ad_t
+    sta .s2
+    sta ADP_OUT,y
+    iny
+    lda ad_w+1
+    sbc ad_t+1
+    sta .s2+1
+    sta ADP_OUT,y
+    iny
+}
+!if .p = 7 {
+    +AD_W .s1
+    lda .s2                 ; u = s2 / 8
+    sta ad_u
+    lda .s2+1
+    asr
+    ror ad_u
+    asr
+    ror ad_u
+    asr
+    ror ad_u
+    sta ad_u+1
+    +AD_D .s1, .s2
+    asr                     ; d / 2
+    sta ad_t+1
+    txa
+    ror
+    clc                     ; + s1 + step
+    adc ad_w
+    sta ad_t
+    lda ad_t+1
+    adc ad_w+1
+    sta ad_t+1
+    sec                     ; - u
+    lda ad_t
+    sbc ad_u
+    sta .s2
+    sta ADP_OUT,y
+    iny
+    lda ad_t+1
+    sbc ad_u+1
+    sta .s2+1
+    sta ADP_OUT,y
+    iny
+}
+}
+
+; a block with predictor .p: 4 code bytes, two samples each (the newer
+; sample alternates between ad_p and ad_q, so nothing is copied)
+!macro AD_LOOP .p {
+.again:
+    lda (inp),z
+    inz
+    sta ad_cb
+    lsr
+    lsr
+    lsr
+    lsr
+    ora ad_sh
+    tax
+    +AD_PRED .p, ad_p, ad_q
+    lda ad_cb
+    and #$0f
+    ora ad_sh
+    tax
+    +AD_PRED .p, ad_q, ad_p
+    cpz ad_zend
+    lbne .again
+    jmp ad_next
+}
+
+ad_p0:  +AD_LOOP 0
+ad_p1:  +AD_LOOP 1
+ad_p2:  +AD_LOOP 2
+ad_p3:  +AD_LOOP 3
+ad_p4:  +AD_LOOP 4
+ad_p5:  +AD_LOOP 5
+ad_p6:  +AD_LOOP 6
+ad_p7:  +AD_LOOP 7
+
+adp_end:
+!if adp_end > XFER { !error "ADPCM decoder runs into the Hyppo transfer page" }
+
+; steps: (code - 8) << shift, 16 bits, index shift*16 + code
+* = ADP_DLO
+!for .i, 0, 255 { !byte <((((.i & 15) - 8) << (.i >> 4)) & $ffff) }
+!for .i, 0, 255 { !byte >((((.i & 15) - 8) << (.i >> 4)) & $ffff) }
 
 ; =============================================================================
 ; DMA job templates (page JOBS)
@@ -3700,3 +4714,14 @@ end_of_code:
     !byte 0
     !word 0
     +JOB ATTIC_MB, $00, $06, $00, $00, $0000, $00 ; JT_PUMP: attic -> ring
+    +JOB $00, $80, $06, $00, $00, $0000, $00      ; JT_XFER
+    !byte $0b, $80, $00, $81, $00, $86, 0, $06, $00   ; JT_ADP: ADP_OUT -> audio ring
+    !byte $00
+    !word 0
+    !word ADP_OUT
+    !byte $00
+    !word 0
+    !byte $01
+    !byte 0
+    !word 0
+!if * > PROBES { !error "DMA job templates run into PROBES" }

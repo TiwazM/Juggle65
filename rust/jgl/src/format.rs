@@ -45,9 +45,14 @@ pub const F_SID: u8 = 0x08;
 pub const F_CHECKSUM: u8 = 0x10;
 pub const F_NTSC: u8 = 0x20;
 pub const F_PAL: u8 = 0x40;
+/// Audio chunks hold block ADPCM (see `adpcm`), played as 16-bit; such files
+/// are version 2.
+pub const F_ADPCM: u8 = 0x80;
 
 pub const MAGIC: &[u8; 4] = b"JUGL";
-pub const VERSION: u8 = 1;
+/// The newest format version (2: block ADPCM sound).  Files without ADPCM are
+/// written as version 1, which older players also read.
+pub const VERSION: u8 = 2;
 pub const CPU_HZ: u64 = 40_500_000;
 pub const HEADER_SIZE: usize = 75;
 
@@ -210,7 +215,7 @@ impl Header {
     pub fn pack(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(HEADER_SIZE);
         b.extend_from_slice(MAGIC);
-        b.push(VERSION);
+        b.push(if self.flags & F_ADPCM != 0 { 2 } else { 1 });
         b.push(self.flags);
         b.extend_from_slice(&self.fps_num.to_le_bytes());
         b.extend_from_slice(&self.fps_den.to_le_bytes());
@@ -245,6 +250,9 @@ impl Header {
     pub fn unpack(b: &[u8]) -> Result<Header> {
         if b.len() < HEADER_SIZE || &b[0..4] != MAGIC {
             bail!("not a Juggle65 file");
+        }
+        if b[4] > VERSION {
+            bail!("made by a newer Juggle65 (format version {})", b[4]);
         }
         let u16_ = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
         let u32_ = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
@@ -284,6 +292,19 @@ mod tests {
     fn linear_round_trip() {
         let img: Vec<u8> = (0..FB_SIZE).map(|i| (i * 7 % 251) as u8).collect();
         assert_eq!(from_linear(&to_linear(&img)), img);
+    }
+
+    #[test]
+    fn version_follows_adpcm() {
+        let mut h = Header::default();
+        assert_eq!(h.pack()[4], 1);
+        h.flags = F_AUDIO | F_AUDIO16 | F_ADPCM;
+        let b = h.pack();
+        assert_eq!(b[4], 2);
+        assert_eq!(Header::unpack(&b).unwrap().version, 2);
+        let mut newer = b.clone();
+        newer[4] = VERSION + 1;
+        assert!(Header::unpack(&newer).is_err());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::format::*;
 use crate::media::{self, Scale, VideoReader};
 use crate::quantize::{self, Quantizer, Rng};
 use crate::sim::{self, Chunk, Fps, Model};
-use crate::{psid, refdec};
+use crate::{adpcm, psid, refdec};
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -19,6 +19,18 @@ use std::time::{Duration, Instant};
 pub const LEAD_MIN: f64 = 0.1;
 /// ... with at least this much left in the chip ring.
 pub const RING_LOW: f64 = 32768.0;
+
+/// Player cost of ADPCM sound (measured on an R6 and in Xemu): each audio
+/// chunk, and each piece of up to ADPCM_PIECE blocks of one channel (staged in
+/// and copied out by DMA: ~1490 cycles); the blocks themselves cost what their
+/// predictors cost (`adpcm::BLOCK_CYCLES`).
+pub const ADPCM_CHUNK_CYC: u64 = 600;
+pub const ADPCM_PIECE: u64 = 16;
+pub const ADPCM_PIECE_CYC: u64 = 1500;
+/// How much the ADPCM encoder favours predictors the player decodes quickly
+/// (`adpcm::encode_weighted`): 2 saves about 16% of the decoding time for
+/// 0.4 dB of segmental SNR (measured on 45 s of a pop song).
+pub const ADPCM_ALPHA: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PaletteMode {
@@ -420,9 +432,12 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
     let mut flags: u8 = 0;
     let mut aud16: Vec<i16> = Vec::new();
     let mut aud8: Vec<i8> = Vec::new();
+    let mut adp: Vec<Vec<u8>> = Vec::new();
     let has_audio = o.audio && info.audio.is_some();
     let (mut rate, mut freq_reg, mut lead) = (0u32, 0u32, 0usize);
     let ch = o.audio_channels.clamp(1, 2) as usize;
+    // 5 = block ADPCM (5 bits a sample), decoded by the player to 16 bits
+    let adpcm = o.audio_bits == 5;
     let bits = if o.audio_bits == 8 { 8 } else { 16 };
     if has_audio {
         emit!(Event::Progress {
@@ -434,7 +449,16 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
         let mut a = media::audio_pcm(input, rate, ch as u32, o.start, o.duration)?;
         let need = frame_start_sample(nframes as u64, rate as u64, fps.num, fps.den) as usize * ch;
         a.resize(need, 0);
-        if bits == 16 {
+        if adpcm {
+            adp = (0..ch)
+                .into_par_iter()
+                .map(|c| {
+                    let x: Vec<i16> = a.iter().skip(c).step_by(ch).copied().collect();
+                    adpcm::encode_weighted(&x, &mut adpcm::State::default(), ADPCM_ALPHA)
+                })
+                .collect();
+            flags |= F_ADPCM;
+        } else if bits == 16 {
             aud16 = a;
         } else {
             aud8 = media::to_8bit(&a, 1);
@@ -454,13 +478,29 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
         if lead < 2 {
             bail!("audio ring too small for this rate/fps");
         }
-        log!("  audio {rate} Hz, {ch} ch, {bits} bit, lead {lead} frames");
+        let fmt = if adpcm {
+            "ADPCM".to_string()
+        } else {
+            format!("{bits} bit")
+        };
+        log!("  audio {rate} Hz, {ch} ch, {fmt}, lead {lead} frames");
     }
+    // sound of samples [s0, s1) (ADPCM: multiples of 8, whole blocks)
     let audio_body = |s0: usize, s1: usize| -> Vec<u8> {
         if !has_audio || s1 <= s0 {
             return Vec::new();
         }
         let mut out = Vec::with_capacity((s1 - s0) * ch * 2);
+        if adpcm {
+            let (b0, b1) = (
+                s0 / adpcm::BLOCK * adpcm::BLOCK_BYTES,
+                s1 / adpcm::BLOCK * adpcm::BLOCK_BYTES,
+            );
+            for c in &adp {
+                out.extend_from_slice(&c[b0..b1]);
+            }
+            return out;
+        }
         for c in 0..ch {
             for s in s0..s1 {
                 if bits == 16 {
@@ -473,6 +513,24 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
         out
     };
     let fsample = |n: usize| frame_start_sample(n.min(nframes) as u64, rate as u64, fps.num, fps.den) as usize;
+    // where frame n's sound starts in the stream (ADPCM: rounded down to a block)
+    let asample = |n: usize| {
+        if adpcm {
+            fsample(n) / adpcm::BLOCK * adpcm::BLOCK
+        } else {
+            fsample(n)
+        }
+    };
+    // player cycles for an audio chunk: a DMA copy, or the decoder
+    let audio_cycles = |body: &[u8]| -> u64 {
+        if adpcm {
+            let blocks = (body.len() / adpcm::BLOCK_BYTES) as u64;
+            let pieces = blocks.div_ceil(ADPCM_PIECE) + (ch as u64 - 1);
+            ADPCM_CHUNK_CYC + pieces * ADPCM_PIECE_CYC + adpcm::decode_cycles(body)
+        } else {
+            200 + body.len() as u64 * 2
+        }
+    };
 
     let sid = match &o.sid {
         Some(p) => {
@@ -526,20 +584,17 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
     }
     let bps_all = (bits / 8) * ch;
     if has_audio {
-        let (s0, s1) = (0, fsample(lead));
-        let step = (CHUNK_MAX / bps_all) & !1;
+        let (s0, s1) = (0, asample(lead));
+        let step = if adpcm {
+            CHUNK_MAX / (adpcm::BLOCK_BYTES * ch) * adpcm::BLOCK
+        } else {
+            (CHUNK_MAX / bps_all) & !1
+        };
         let mut a = s0;
         while a < s1 {
             let b = s1.min(a + step);
             let body = audio_body(a, b);
-            put(
-                &mut stream,
-                &mut chunks,
-                CH_AUDIO,
-                &body,
-                0,
-                200 + ((b - a) * bps_all * 2) as u64,
-            );
+            put(&mut stream, &mut chunks, CH_AUDIO, &body, 0, audio_cycles(&body));
             a = b;
         }
     }
@@ -599,7 +654,7 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
         let weights = quantize::focus_weights(&rgb, prev_src.as_deref(), o.focus);
         level = (BUFFER_SIZE as f64).min(level + per_frame_in);
         let (bi, fi) = (n & 1, (n + 1) & 1);
-        let abody = audio_body(fsample(n + lead), fsample(n + lead + 1));
+        let abody = audio_body(asample(n + lead), asample(n + lead + 1));
         let fixed = if abody.is_empty() { 0 } else { 3 + abody.len() }
             + if new_pal { 3 + 768 } else { 0 }
             + 3
@@ -655,7 +710,7 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
                         let mut p = stream.len();
                         let mut parts: Vec<(u8, usize, u64)> = Vec::new();
                         if !abody.is_empty() {
-                            parts.push((CH_AUDIO, abody.len(), 200 + abody.len() as u64 * 2));
+                            parts.push((CH_AUDIO, abody.len(), audio_cycles(&abody)));
                         }
                         if new_pal {
                             parts.push((CH_PALETTE, 768, 2500));
@@ -692,14 +747,7 @@ pub fn encode(input: &Path, output: &Path, o: &Options, ev: &mut dyn FnMut(Event
         rc_levels[ti] += 1;
         level -= size as f64;
         if !abody.is_empty() {
-            put(
-                &mut stream,
-                &mut chunks,
-                CH_AUDIO,
-                &abody,
-                n,
-                200 + abody.len() as u64 * 2,
-            );
+            put(&mut stream, &mut chunks, CH_AUDIO, &abody, n, audio_cycles(&abody));
         }
         if new_pal {
             put(&mut stream, &mut chunks, CH_PALETTE, &palette_regs(&qz.pal), n, 2500);

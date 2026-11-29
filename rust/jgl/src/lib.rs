@@ -4,6 +4,7 @@
 //! Juggle65 app.  It is a port of the Python encoder in the same repository
 //! (`jgl/`); the file format is described in DESIGN.md.
 
+pub mod adpcm;
 pub mod codec;
 pub mod d81;
 pub mod denoise;

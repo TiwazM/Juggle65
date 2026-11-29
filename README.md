@@ -1,6 +1,6 @@
 # Juggle65: lossless full-colour video for the stock MEGA65
 
-320×200, 256 colours, 25/30/50/60 fps, PCM sound or a SID tune, streamed
+320×200, 256 colours, 25/30/50/60 fps, PCM or ADPCM sound or a SID tune, streamed
 from the SD card as `.JGL` files. The codec reproduces the indexed frames exactly. A
 45GS02 player written in ACME runs the decoding mostly on the DMAgic.
 
@@ -98,7 +98,7 @@ Options that matter:
 |---|---|---|
 | `--fps` | 25 | PAL display: 12.5, 16.67, 25, 50. NTSC: 15, 20, 30, 60 (14.99 … 59.94); `30x`/`60x` exact. The lower the rate, the more of the card each frame gets (see the table above) |
 | `--scale` | fit | `fit` (letterbox), `fill` (crop), `stretch` |
-| `--audio-rate`, `--audio-bits`, `--stereo` | 22050, 16, mono | the rate is moved to the nearest one the audio DMA can play exactly (22050 becomes 22018 Hz) |
+| `--audio-rate`, `--audio-bits`, `--stereo` | 22050, 16, mono | the rate is moved to the nearest one the audio DMA can play exactly (22050 becomes 22018 Hz); `--audio-bits 5` is ADPCM: about as clean as 8-bit at 63% of its size, decoded by the player (about 5–6% of the CPU for 22 kHz mono), and needs a player from 0.1.6 on |
 | `--no-audio` | | |
 | `--sid FILE.sid [--sid-song N]` | | play a PSID tune (50/60 Hz) during the video; with or without PCM sound |
 | `--sd-rate` | 0.66 | MB/s the stream must fit; rate control keeps it under that. An R6 delivers 0.69–0.77 MB/s during playback with the current core |
@@ -122,9 +122,13 @@ PC and writes PNGs.
    `python3 juggle65.py d81 MOVIE.D81 MOVIE.PRG`, and copy that next to it.
 3. On the MEGA65: `MOUNT "MOVIE.D81"`, `DLOAD "MOVIE"`, `RUN`.
 
-The player takes the machine over (it needs the 128 KB ROM area for its
-buffer), so press reset when you are done. Any key stops playback. It loops
-the video otherwise. Fragmented files are fine (up to 255 runs). It
+**Space** pauses and resumes; **any other key** stops playback and returns to
+BASIC with the program still loaded, so `RUN` plays it again. The player
+takes the machine over while it plays (it uses the 128 KB ROM area as its
+buffer) and puts everything back on the way out: the ROM, the screen, memory
+and the display settings, including PAL/NTSC and CRT emulation, which it
+keeps on during playback if you have it switched on. It loops the video
+otherwise. Fragmented files are fine (up to 255 runs). It
 switches the display to PAL for 25/50 fps streams and to NTSC for 30/60.
 
 The card is slower than most streams at 50 or 60 fps, so the player

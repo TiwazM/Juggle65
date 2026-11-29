@@ -46,6 +46,25 @@ def mem(addr, n):
     return data
 
 
+def screen_text():
+    """BASIC's text screen as lines (screen codes -> ASCII), via the VIC's pointers."""
+    io = mem(0xFFD3000, 0x80)
+    addr = io[0x60] | io[0x61] << 8 | io[0x62] << 16 | (io[0x63] & 0x0F) << 24
+    step = io[0x58] | io[0x59] << 8
+    cols = io[0x5E] or 40
+    raw = mem(addr, step * 25)
+    lines = []
+    for row in range(25):
+        t = ""
+        for c in raw[row * step:row * step + cols]:
+            c &= 0x7F
+            t += chr(c + 0x40) if 1 <= c <= 0x1A else (chr(c) if 0x20 <= c <= 0x3F else ("@" if c == 0 else "?"))
+        lines.append(t.rstrip())
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
 def u16(b, o):
     return b[o] | b[o + 1] << 8
 
@@ -65,6 +84,8 @@ def main():
     ap.add_argument("--no-reset", action="store_true")
     ap.add_argument("--audio-watch", action="store_true",
                     help="also log the audio DMA play position and the player's write position at every poll")
+    ap.add_argument("--exit-key", help="at the end, type this key (the player returns to BASIC) and check "
+                    "the ROM, the display settings and BASIC's screen")
     ap.add_argument("--json")
     a = ap.parse_args()
 
@@ -74,6 +95,9 @@ def main():
     if a.dir:
         m65("type", f'chdir "{a.dir.lower()}",u12~M')
         time.sleep(2)
+    if a.exit_key:
+        rom0 = mem(0x20000, 0x20000)
+        io0 = mem(0xFFD3000, 0x80)
     t0 = time.time()
     m65("prg", "-r", a.prg)
     res = {"prg": a.prg, "build": a.build}
@@ -86,13 +110,16 @@ def main():
         if a.audio_watch:
             cur = mem(0xFFD372A, 3)
             play = (cur[0] | cur[1] << 8) - 0x2000          # offset in the 24 KB left ring
+            cr = mem(0xFFD374A, 3)
+            play_r = (cr[0] | cr[1] << 8) - 0x8000          # right ring (stereo; idle in mono)
             fr = mem(0xFFD3724, 3)                          # the rate the sound sync has set
             freq = fr[0] | fr[1] << 8 | fr[2] << 16
             awp = u16(b, 0x4A)
             gap = (awp - play) % 0x6000
             watch.append({"t": round(time.time() - t0, 2), "frame": u16(b, OFF["frame_no"]),
                           "shown": u16(b, OFF["shown"]), "stalls": u16(b, OFF["stalls"]),
-                          "play": play, "write": awp, "gap": gap, "freq": freq})
+                          "play": play, "write": awp, "gap": gap, "freq": freq, "play_r": play_r,
+                          "lr": (play - play_r + 0x3000) % 0x6000 - 0x3000})
             print(f"\n    t {time.time() - t0:6.1f}s shown {u16(b, OFF['shown']):5d} play {play:5d} write {awp:5d} "
                   f"gap {gap:5d} bytes rate {freq}", end="", file=sys.stderr, flush=True)
         fn, shown, stalls = u16(b, OFF["frame_no"]), u16(b, OFF["shown"]), u16(b, OFF["stalls"])
@@ -110,6 +137,16 @@ def main():
             res["timeout"] = a.build != "plain"
             break
     print(file=sys.stderr)
+    if a.exit_key and not res.get("error"):
+        res["sys_map_known"] = mem(0x4290, 1)[0] == 0x80    # the player recognised BASIC's SYS trampoline
+        m65("type", a.exit_key)
+        time.sleep(4)
+        io1 = mem(0xFFD3000, 0x80)
+        rom1 = mem(0x20000, 0x20000)
+        res["exit"] = {"rom_bytes_changed": sum(x != y for x, y in zip(rom0, rom1)),
+                       "d054": [io0[0x54], io1[0x54]], "d06f": [io0[0x6F], io1[0x6F]],
+                       "screen": screen_text()[-6:]}
+        print("\n".join(res["exit"]["screen"]), file=sys.stderr)
     if a.audio_watch:
         res["audio_watch"] = watch
     res.update(frames_decoded=u16(b, OFF["frame_no"]), shown=u16(b, OFF["shown"]),

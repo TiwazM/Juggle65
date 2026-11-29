@@ -69,7 +69,7 @@ SD card ──SPI 20 MHz──> sector buffer ──DMA 512 B──> 128 KB stre
                                                          │
                                                          ▼
      back buffer (bank 4 or 5, 64000 B FCM tiles) ──flip in the raster IRQ──> screen
-     audio chunks ──DMA──> audio rings (bank 1) ──audio DMA──> DAC/HDMI
+     audio chunks ──DMA (ADPCM: CPU decode)──> audio rings (bank 1) ──audio DMA──> DAC/HDMI
 ```
 
 **Decoding is done by the DMAgic.** Literal pixels are copied from the stream ring by
@@ -112,7 +112,7 @@ frame would overflow the playback model's buffer at the chosen SD rate, the enco
 re-quantises it with stronger stabilisation. Whatever indexed frames come out, the
 codec reproduces them exactly, and the encoder proves it by decoding its own output.
 
-## File format (version 1)
+## File format (versions 1 and 2)
 
 Files have the extension `.JGL`. Sector 0 is the header (all little-endian); the chunk
 stream starts at byte 512.
@@ -120,8 +120,8 @@ stream starts at byte 512.
 | offset | size | field |
 |---|---|---|
 | `$00` | 4 | `"JUGL"` |
-| `$04` | 1 | version (1) |
-| `$05` | 1 | flags: 1 audio, 2 stereo, 4 16-bit audio, 8 SID, `$10` checksums, `$20` NTSC display, `$40` PAL display |
+| `$04` | 1 | version: 2 when the sound is ADPCM, otherwise 1 (which older players also read) |
+| `$05` | 1 | flags: 1 audio, 2 stereo, 4 16-bit audio, 8 SID, `$10` checksums, `$20` NTSC display, `$40` PAL display, `$80` ADPCM sound (with 4: played as 16-bit) |
 | `$06` | 2+2 | frame rate numerator / denominator |
 | `$0A` | 4 | frame count |
 | `$0E` | 4 | audio rate (Hz, informational) |
@@ -139,7 +139,7 @@ A chunk is a type byte, a 2-byte body length (at most 8,192) and the body:
 | type | body |
 |---|---|
 | `$01` video | ops, ended by EXT END; a frame's cursor continues across its video chunks |
-| `$02` audio | samples (stereo: all left, then all right) for the frame `lead` frames ahead |
+| `$02` audio | samples (stereo: all left, then all right) for the frame `lead` frames ahead; with ADPCM, whole blocks (below) |
 | `$03` palette | 768 bytes: red, green, blue register values; shown with the next frame |
 | `$04` frame | end of frame; with checksums, two 32-bit sums of the frame buffer |
 | `$05` SID | tune data, copied to the load address in order |
@@ -147,6 +147,33 @@ A chunk is a type byte, a 2-byte body length (at most 8,192) and the body:
 
 Op header byte `OOOLLLLL`: L = 1–29 is the length, L = 30 means 30 + the next byte,
 and L = 31 means a 16-bit length follows. The cursor `p` starts at 0 for each frame.
+
+### ADPCM sound (version 2)
+
+Block ADPCM: 8 samples in 5 bytes, 5 bits a sample (`rust/jgl/src/adpcm.rs` is the
+reference). Byte 0 holds the shift (bits 7–4) and the predictor (bits 2–0); bytes 1–4
+hold eight 4-bit codes, high nybble first. A sample is
+
+    predict(p, s1, s2) + ((code − 8) << shift)
+
+with s1, s2 the channel's two previous samples, all in 16 bits with wrap-around, so the
+encoder sees the player's output bit for bit. With d = s1 − s2 and arithmetic shifts,
+the predictors are 0: 0, 1: s1, 2: s1 + d, 3: s1 + d/2, 4: s1 + d/4, 5: s1 + d/2 + d/4,
+6: s1 − s1/8, 7: s1 + d/2 − s2/8. Each channel's state starts at zero and carries
+across blocks and chunks. A frame's sound starts at its first sample rounded down to a
+multiple of 8, so every chunk holds whole blocks. The encoder tries every predictor
+and shift greedily, then searches the best three properly with a beam of 8 code paths
+and keeps the one with the least squared error, weighed by how long the player takes
+to decode the predictor (from 52 cycles a sample for predictor 0 to 162 for
+predictor 7): a block's error counts 1 + 2 × cycles / 1000 times, so a cheaper
+predictor wins where it is nearly as good.
+
+Measured on 45 s of a 1987 pop song at 22,018 Hz (segmental SNR, the mean over 512-sample
+slices, so quiet passages count as much as loud ones): 32.2 dB for 13.8 KB/s mono (32.6 dB
+without the weighing, at 16% more decoding time), against 32.3 dB for dithered 8-bit PCM
+(22 KB/s) and 25.5 dB for standard IMA ADPCM (11 KB/s).
+On a 20 s stereo clip the sound took 27.5 KB/s instead of 88. The encoder runs at about
+100× real time per channel.
 
 | op | args | effect | measured cost (cycles) |
 |---|---|---|---|
@@ -199,10 +226,36 @@ with the quantiser's output.
   reads the MBR and each FAT32 boot sector itself to find the partition and cluster, then
   follows the FAT chain to build up to 255 extents. Errors print a message and return to
   BASIC.
-* **Takeover.** No MAP, `$01 = $35`, `$D030 = $04`, banks 2–3 write-enabled, own IRQ/NMI
-  vectors. The display is set to FCM 40×25 with 16-bit characters, two screen maps in
-  bank 1 and colour RAM `$00,$FF`, and to PAL or NTSC as the stream asks. Audio DMA
-  channels 0 and 2 get their rings (24 KB each) in bank 1.
+* **Takeover.** First the player notes BASIC's machine state (stack pointer, CPU port,
+  VIC registers, DMA and audio settings, CIA control registers, and which interrupts
+  the KERNAL uses: the raster line where its interrupt flag comes up, and which CIA
+  sources fire with IR set) and copies everything playback will overwrite to attic RAM
+  (`$80C0000-$80FC7FF`): the ROM in banks 2–3, bank 1 up to `$1DFFF`, 2 KB of colour
+  RAM, bank 0 outside the player (`$0000-$1FFF`, `$6000-$FFFF`, where a SID tune may
+  load), and palette banks 0–1 (to `$4300`). Then: no MAP, `$01 = $35`, `$D030 = $04`,
+  banks 2–3 write-enabled, own IRQ/NMI vectors. The display is set to FCM 40×25 with
+  16-bit characters, two screen maps in bank 1 and colour RAM `$00,$FF`, and to PAL or
+  NTSC as the stream asks; CRT emulation (`$D054` bit 5) and smoothing (bit 3) are kept
+  as the user set them. Audio DMA channels 0 and 2 get their rings (24 KB each) in
+  bank 1. A Hyppo trap may move the DMA list address registers, so they are set again
+  after each one.
+* **Keys.** Space toggles a pause: the vblank interrupt stops the clock and flips, the
+  PCM sound frequency goes to 0 (as in a stall, so the sound sync sees nothing
+  missing), a SID tune's play calls stop and its volume goes to 0 (back to 15 on
+  resume; a tune that sets its filters only now and then has them off until it next
+  does). Any other key, or an error, returns to BASIC.
+* **Back to BASIC.** Sound and interrupts off, the saved memory copied back, ROM
+  write protection on again (writing `$D641`, Hyppo's memory trap, with A = 0), DMA, audio and VIC registers
+  restored (VIC-II/III ones with hot registers on, then the VIC-IV layout exactly), and
+  last bank 0's low 8 KB, which holds the stack, with no stack use until the stack
+  pointer is BASIC's again. The player then returns from BASIC's `SYS` call, whose RAM
+  trampoline (`$039D` in ROM 920413) restores BASIC's memory map. Before that the
+  player sets the map the KERNAL gave the call (it keeps it at `$011C`; used only when
+  the trampoline's code is recognised) and returns just after the KERNAL's raster
+  interrupt line, so no interrupt arrives before BASIC's map is back. An error message
+  is printed through the KERNAL. Checked in Xemu: ROM, bank 1, colour RAM and bank 0
+  above `$6000` identical afterwards, `RUN` plays again, `DIR` works, the cursor
+  blinks.
 * **Streaming.** A sector read is issued and decoding continues. Whenever the decoder
   polls (each op, each 1 KB DMA piece, every wait loop) and the controller is idle, one
   DMA job copies the finished sector out and the next read is issued at once. The sector
@@ -222,6 +275,18 @@ with the quantiser's output.
   is on screen (the back buffer is then free). FRAME marks the frame ready and the raster
   interrupt flips the screen map and the palette bank. Audio chunks are written ahead
   without waiting.
+* **ADPCM.** Each audio chunk is decoded a channel at a time in pieces of up to 16
+  blocks: one DMA job stages the compressed piece in `$5D00`, the CPU decodes it into
+  256 bytes at `$5C00`, and one or two DMA jobs copy those into the ring. The decoder
+  (`$4900-$4EFF`) has a loop per predictor, two samples per code byte, with the newer
+  sample alternating between two base-page words so nothing is copied; the step comes
+  from two 256-byte tables indexed by shift × 16 + code (`$5A00`, `$5B00`). On the
+  45GS02 a memory access costs 3–6 cycles and a register one 1, so the predictors are
+  written to keep intermediate bytes in A and X. A predictor costs 52–162 cycles a
+  sample; with the encoder's weighing the music video averages 90 in Xemu with R6
+  timing (110 without it, 112 on an R6), plus about 12 for the DMA work: about 5.5% of
+  the CPU for 22 kHz mono, 11% for stereo, 22% for 44 kHz stereo. The encoder's timing
+  model charges each block what its predictor costs.
 * **SID.** CIA 1 timer A calls the tune's play routine at 50 or 60 Hz. The tune runs with
   base page `$00` and the player with `$5F00`, so the tune's zero page is its own. A tune
   must fit in `$0400-$1FFF`, `$6000-$CFFF` or `$E000-$FFF9` (the encoder checks).
@@ -239,6 +304,7 @@ with the quantiser's output.
 | screen output | screenshots at 5 points, including a palette switch: identical to the reference, pixel for pixel |
 | fragmented file | 121 extents: all frames exact |
 | audio rings | bytes written equal the stream's audio, mono 16-bit and stereo 8-bit, across wraps |
+| ADPCM sound | snapshots of both rings (12,288 samples each, mid-stream and at the end) equal the Rust decoder's output: 16.67 fps stereo and 25 fps mono; all checksums pass. Bench build: 0 stalls for 22 kHz stereo at 16.67 fps and mono at 25 fps; 3 stalled vblanks in 375 frames for 44 kHz stereo at 25 fps |
 | SID | play routine called exactly 100 times in 100 PAL frames |
 | real user path | MOUNT the D81, DLOAD, RUN: finds the video next to the image and plays |
 | missing file | prints "JUGGLE65: VIDEO FILE NOT FOUND IN THIS DIRECTORY", back to BASIC |
@@ -336,9 +402,32 @@ card's `JUGGLE65` folder).
 
   The loop settled on a rate register of 9135.6 for a nominal 9121 within 5 s and held
   it: a ratio of 1.0016007, within 2 ppm of 625 / 624. The sound plays 3 cents sharp.
+* **An R6's NTSC display draws 526 lines a frame, not 525** (59.826 Hz): on a 90 s
+  29.97 fps 16-bit stereo clip the sound loop settled at 9103.6 for a nominal 9121, a
+  ratio of 0.998097 = 525/526 (3 cents flat). No stalls, the gap steady at the 8-frame
+  lead (11–13 KB), and the two channels' play positions moved apart by about 7 bytes in
+  90 s, so steering channel 0 alone keeps channel 2 too.
+* **The full 3:32 clip twice through** (16.67 fps, 7.3 minutes, the 32-bit cycle clock
+  wrapping every 106 s): no stalls, the sound gap flat in each pass (−0.08 and
+  +0.59 bytes/s); at the loop restart the rate starts again from nominal and is back at
+  9135–9136 within 4 s.
+* **Forced stalls** (the same clip with the card held to 0.40 MB/s by the `THROTTLE`
+  build: 30% of all vblanks stalled): the sound rate read 9134–9136 whenever the sound
+  ran, as without stalls, and never moved towards its ±0.8% limit. A stall stops the
+  clock and the sound together, so the loop sees no error from it.
+* **Back to BASIC on the R6**: after each of these runs a key returned to `READY.`, the
+  player had recognised the ROM's `SYS` trampoline, the 128 KB of ROM read back
+  identical, and `$D054` (with CRT emulation on, `$60`) and `$D06F` (`$87`: the machine
+  starts in NTSC) were as before.
 * **NTSC on an R6 has no raster lines 0–7**: the VIC-II counter runs from about 8 to 262.
   A wait for line 0 hangs (the bench build's DMA probe did); the player waits for line
   100 instead.
+* **ADPCM sound** (60 s of the music video, 16.67 fps, 22 kHz stereo ADPCM before the
+  encoder weighed decoding time, PAL, card root; 75 s watched, through one loop
+  restart): no stalls; the decoder took 112 cycles
+  a sample (Xemu: 110) and the DMA work 1,491 cycles a piece (Xemu: 1,482), so 125
+  cycles a sample in all. The sound sync behaved as with PCM: rate 9134–9136, left and
+  right locked. By ear it sounded right.
 
 ## Xemu notes (found while measuring)
 
@@ -366,9 +455,13 @@ card's `JUGGLE65` folder).
   an R6 in PAL mode (85 s, see *On a MEGA65 R6*); NTSC timing on an R6 is not measured
   yet, but the sound loop does not depend on it. Mono PCM uses channel 0 sent to both sides. A mono SID tune writes only the left SID
   pair.
+* ADPCM sound is checked bit for bit in Xemu, and timed and heard on an R6 (*On a MEGA65 R6*).
 * PSID only (no RSID or tunes that install their own interrupt), and illegal NMOS
   opcodes will not run on the 45GS02.
-* The player takes over banks 2–3, so the machine needs a reset afterwards.
+* The return to BASIC is checked in Xemu (ROM 920413) and on an R6. Another ROM version's `SYS`
+  trampoline is not recognised; the player then returns without restoring the KERNAL's
+  map itself (safe, by the timing above) but prints no error message after the
+  takeover.
 * Full-screen motion that is not vertical or 8-pixel horizontal costs literal bytes.
   A column-copy op (DMA skip rate 8) could handle any horizontal shift. The format keeps
   room for it in the EXT op.
