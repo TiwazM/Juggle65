@@ -119,9 +119,9 @@ jobs:
         run: |
           mkdir smoke && cd smoke
           case "${{ matrix.name }}" in
-            macos) ditto -x -k ../dist/*.zip . ; DIR=Juggle65.app/Contents/Resources ; CLI=Juggle65.app/Contents/MacOS/juggle65-cli ;;
-            windows) unzip -q ../dist/*.zip ; DIR=Juggle65 ; CLI=Juggle65/juggle65.exe ;;
-            linux) tar xzf ../dist/*.tar.gz ; DIR=juggle65 ; CLI=juggle65/juggle65 ;;
+            macos) ditto -x -k ../dist/*.zip . ; DIR=Juggle65.app/Contents/Resources ; CLI=Juggle65.app/Contents/MacOS/juggle65-cli ; MENU=JUGGLE65.D81 ;;
+            windows) unzip -q ../dist/*.zip ; DIR=Juggle65 ; CLI=Juggle65/juggle65.exe ; MENU=Juggle65/JUGGLE65.D81 ;;
+            linux) tar xzf ../dist/*.tar.gz ; DIR=juggle65 ; CLI=juggle65/juggle65 ; MENU=juggle65/JUGGLE65.D81 ;;
           esac
           "$DIR/ffmpeg" -v error -f lavfi -i testsrc2=size=320x240:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 \
             -t 3 -c:v rawvideo -pix_fmt bgr24 -c:a pcm_s16le clip.avi
@@ -133,6 +133,8 @@ jobs:
           "$CLI" encode clip.avi -o CB.JGL --codec cinema --checksums --d81
           "$CLI" verify CB.JGL
           "$CLI" encode clip.avi -o SLOW.JGL --fps 16.67 --no-audio
+          "$CLI" menu -o MENU.D81
+          cmp MENU.D81 "$MENU"        # the menu disk in the archive is the one the tool writes
           ls -la
 
       - uses: actions/upload-artifact@v4

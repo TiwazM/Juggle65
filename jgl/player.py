@@ -16,7 +16,7 @@ def throttle_ticks(mb_per_s):
 
 
 def assemble(out_prg, bench=False, verify=False, throttle=0.0, labels=None, sdbench=False,
-             codebook=False):
+             codebook=False, universal=False):
     acme = shutil.which("acme")
     if not acme:
         raise SystemExit("acme not found (brew install acme)")
@@ -33,6 +33,8 @@ def assemble(out_prg, bench=False, verify=False, throttle=0.0, labels=None, sdbe
         args.append("-DSDBENCH=1")
     if codebook:
         args.append("-DCODEBOOK=1")
+    if universal:
+        args.append("-DUNIVERSAL=1")
     # extra assembler settings for experiments, e.g. JGL_ASM_DEFINES="-DCPU_MAX=32"
     args += os.environ.get("JGL_ASM_DEFINES", "").split()
     args.append(os.path.abspath(ASM))
@@ -69,3 +71,36 @@ def build_player(out_prg, filename="VIDEO.JGL", bench=False, verify=False, throt
     with open(out_prg, "wb") as f:
         f.write(data)
     return syms
+
+
+MENU_ASM = os.path.join(HERE, "..", "player", "menu.asm")
+MENU_LOGO = os.path.join(HERE, "..", "player", "menu_logo.bin")   # tools/menu_logo.py
+
+
+def build_menu(out_prg, labels=None):
+    """JUGGLE65.PRG: the menu (player/menu.asm) with both players inside, which
+    lists the .JGL files of an SD card folder and plays any of them."""
+    out_prg = os.path.abspath(out_prg)
+    acme = shutil.which("acme")
+    if not acme:
+        raise SystemExit("acme not found (brew install acme)")
+    with tempfile.TemporaryDirectory() as td:
+        defs = []
+        for tag, cb in (("A", False), ("B", True)):
+            prg = os.path.join(td, f"u{int(cb)}.prg")
+            lbl = os.path.join(td, f"u{int(cb)}.lbl")
+            assemble(prg, labels=lbl, codebook=cb, universal=True)
+            s = symbols(lbl)
+            # the menu relies on these
+            assert s["entry"] == 0x2020 and s["BP"] + s["errcode"] == 0x5F5E, tag
+            assert s["uloop"] == s["fname"] + 64, tag
+            assert os.path.getsize(prg) - 2 <= 0x3F00, tag
+            defs.append(f"-DFNAME_{tag}=${s['fname']:04x}")
+        shutil.copy(MENU_LOGO, td)
+        args = [acme, "-f", "cbm", "-o", out_prg, *defs]
+        if labels:
+            args += ["-l", labels]
+        # (the players and the logo are included from the current folder)
+        r = subprocess.run(args + [os.path.abspath(MENU_ASM)], capture_output=True, text=True, cwd=td)
+        if r.returncode:
+            raise SystemExit("acme failed:\n" + r.stdout + r.stderr)

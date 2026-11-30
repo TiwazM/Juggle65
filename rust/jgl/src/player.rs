@@ -24,6 +24,15 @@ const BENCH_CB: &[u8] = include_bytes!("../players/BENCHCB.PRG");
 const DEFAULT_NAME: &[u8] = b"VIDEO.JGL";
 const NAME_FIELD: usize = 64;
 
+/// The menu (player/menu.asm, with both players inside): lists the .JGL files
+/// of an SD card folder and plays any of them, so one disk serves every video.
+pub const MENU: &[u8] = include_bytes!("../players/JUGGLE65.PRG");
+
+/// A D81 holding the menu as "JUGGLE65".
+pub fn menu_d81() -> Result<Vec<u8>> {
+    crate::d81::make_d81(&[("JUGGLE65".to_string(), MENU.to_vec())], "JUGGLE65")
+}
+
 /// A player PRG that opens `filename` (a plain name in the same folder);
 /// `codebook`: for a file made with the codebook codec.
 pub fn build_player(filename: &str, build: Build, codebook: bool) -> Result<Vec<u8>> {
@@ -63,5 +72,21 @@ mod tests {
         let c = build_player("movie.jgl", Build::Bench, true).unwrap();
         assert!(c.windows(9).any(|w| w == b"MOVIE.JGL"));
         assert_ne!(c, build_player("movie.jgl", Build::Bench, false).unwrap());
+    }
+
+    #[test]
+    fn menu_holds_both_players() {
+        // BASIC line at $2001: BANK 0:SYS $6000 (the menu)
+        assert_eq!(&MENU[..2], &[0x01, 0x20]);
+        assert!(MENU[2..40].windows(6).any(|w| w == b" $6000"));
+        // the players' entry code: the Lossless one at $2020, the Cinema one
+        // stored at $8000 (its $2001); later code differs from the per-file builds
+        let code = 2 + 0x2020 - 0x2001;
+        assert_eq!(&MENU[code..code + 12], &PLAIN[code..code + 12]);
+        let cb = 2 + 0x8000 - 0x2001 + 0x1f;
+        assert_eq!(&MENU[cb..cb + 12], &PLAIN_CB[code..code + 12]);
+        assert!(MENU.windows(9).filter(|w| *w == b"VIDEO.JGL").count() == 2);
+        let d = menu_d81().unwrap();
+        assert_eq!(d.len(), 819_200);
     }
 }

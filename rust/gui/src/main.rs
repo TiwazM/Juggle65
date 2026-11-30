@@ -236,6 +236,8 @@ struct App {
     test_encode: bool,
     frames: u64,
     play_started: Option<std::time::Instant>,
+    /// Where "Save the menu disk" wrote JUGGLE65.D81, or why it could not.
+    menu_note: Option<Result<PathBuf, String>>,
 }
 
 const FPS_CHOICES: [(&str, &str); 8] = [
@@ -332,6 +334,7 @@ impl App {
             test_encode: std::env::var_os("JUGGLE65_AUTOENCODE").is_some(),
             frames: 0,
             play_started: None,
+            menu_note: None,
         }
         .with_test_input()
     }
@@ -772,6 +775,35 @@ impl App {
                 });
                 ui.checkbox(&mut self.s.make_player, "Player program (.PRG)");
                 ui.checkbox(&mut self.s.make_d81, "Disk image with the player (.D81)");
+                ui.add_space(4.0);
+                let menu_tip = "JUGGLE65.D81: one disk for all your videos. Put it in a folder on the \
+                    MEGA65's SD card, MOUNT it, DLOAD \"JUGGLE65\" and RUN: it lists the .JGL files \
+                    there (and in folders) and plays the one you pick.";
+                if ui.button("Save the menu disk…").on_hover_text(menu_tip).clicked() {
+                    let mut dlg = rfd::FileDialog::new().set_file_name("JUGGLE65.D81");
+                    if let Some(d) = &self.s.out_dir {
+                        dlg = dlg.set_directory(d);
+                    }
+                    if let Some(p) = dlg.save_file() {
+                        self.menu_note = Some(
+                            jgl::player::menu_d81()
+                                .and_then(|b| Ok(std::fs::write(&p, b)?))
+                                .map(|_| p)
+                                .map_err(|e| format!("{e:#}")),
+                        );
+                    }
+                }
+                match &self.menu_note {
+                    Some(Ok(p)) => {
+                        ui.label(RichText::new(format!("Saved {}", p.display())).small().weak());
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(Color32::from_rgb(220, 80, 60), e);
+                    }
+                    None => {
+                        ui.label(RichText::new("Plays any video in its folder: then the per-video player is not needed.").small().weak());
+                    }
+                }
             });
 
             let o = &mut self.s.opts;
@@ -1034,7 +1066,7 @@ impl App {
             }
         });
         if !self.written.is_empty() {
-            ui.label(RichText::new("On the MEGA65: copy the .JGL and .D81 to the SD card, then MOUNT the D81, DLOAD and RUN the player. Space pauses; any other key returns to BASIC.").small().weak());
+            ui.label(RichText::new("On the MEGA65: copy the .JGL and .D81 to the SD card, then MOUNT the D81, DLOAD and RUN the player. Space pauses; any other key returns to BASIC. Or use the menu disk (Output › Save the menu disk) to pick any video in a folder.").small().weak());
         }
     }
 }

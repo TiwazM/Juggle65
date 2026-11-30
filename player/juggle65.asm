@@ -42,6 +42,7 @@
 !ifndef NOLOOP   { NOLOOP = BENCH | VERIFY }
 !ifndef ADPBENCH { ADPBENCH = 0 }   ; time the ADPCM decoder (adb_* counters)
 !ifndef CODEBOOK { CODEBOOK = 0 }   ; the codebook codec's player
+!ifndef UNIVERSAL { UNIVERSAL = 0 } ; a player image for the menu (player/menu.asm)
 !ifndef PROBE_N  { PROBE_N = 64 }
 !ifndef PROBE_K  { PROBE_K = 1000 }
 
@@ -317,7 +318,11 @@ PROBES      = JOBS+$f0      ; 8  bench, CIA ticks: 64000 B chip->attic, 125 SD->
     !byte $fe, $02          ; BANK
     !pet " 0:"
     !byte $9e               ; SYS
+!if UNIVERSAL {
+    !pet " $6000"           ; the menu (RUN after quitting it opens it again)
+} else {
     !pet " $2020"
+}
     !byte 0
 .bend:
     !word 0
@@ -919,6 +924,10 @@ setup_error:
     tab
 print_error:                ; B = 0 and the KERNAL mapped (BASIC's SYS map)
     ldz #0
+!if UNIVERSAL {             ; the menu shows BP+errcode itself
+    cli
+    rts
+}
     ldx #0
 -   lda errmsg_head,x
     beq +
@@ -2457,6 +2466,12 @@ do_end:
     sta $d610
     jmp stop
 } else {
+!if UNIVERSAL {
+    bit uloop               ; the menu's loop setting
+    bmi +
+    jmp stop
++
+}
     sei
     lda #0
     sta $d01a
@@ -4175,6 +4190,10 @@ save_state:                 ; at entry: BASIC, the KERNAL and its interrupts are
     dex
     bpl -
     ldx sv_sp               ; and the call returns into it
+!if UNIVERSAL {
+    inx                     ; (through the menu: one return address further up)
+    inx
+}
     lda $0101,x
     cmp #$9c
     bne .unknown
@@ -4542,6 +4561,9 @@ em8:        !pet "file shorter than its header says", 0
             !align 255, 0
 fname:      !text "VIDEO.JGL", 0
             !fill 64 - (* - fname), 0
+!if UNIVERSAL {
+uloop:      !byte $80       ; bit 7: start again at the end (set by the menu)
+}
 
 end_of_code:
 !if end_of_code > SV { !error "player code runs into the saved state at SV" }

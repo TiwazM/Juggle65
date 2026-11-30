@@ -30,6 +30,8 @@ encodes, says whether the video will play without a stall at the card speed
 you set, lets you play, pause, step and scrub through the result with its
 sound (or any other `.JGL`, opened or dropped on the window), and writes the video
 (`.JGL`), the player (`.PRG`) and a disk image holding the player (`.D81`).
+**Save the menu disk** (under Output) writes `JUGGLE65.D81`, one player for
+all your videos (see *The menu disk* below); the downloads include it too.
 The same encoder is also a command-line tool, `juggle65`, with the options of
 `juggle65.py` below and no need for Python (the 62 s test clip: 13 s at
 25 fps, 32 s at 50 fps, against 18 s and 37 s in Python). With denoise off
@@ -154,6 +156,30 @@ python3 juggle65.py player --verify-build ...  # checks every frame's checksum (
 python3 juggle65.py player --bench ...         # per-frame timings to attic RAM at $8000000
 ```
 
+### The menu disk
+
+`JUGGLE65.D81` (in the downloads, from the app's **Save the menu disk**, or
+`juggle65 menu -o JUGGLE65.D81`) plays any `.JGL`, so a video needs no player
+of its own. Copy it into a folder of videos on the SD card, then
+`MOUNT "JUGGLE65.D81"`, `DLOAD "JUGGLE65"`, `RUN`. It lists the `.JGL` files
+in that folder and its sub-folders, with each file's title, length, frame
+rate, PAL/NTSC, codec and sound, beside the Juggle65 logo:
+
+| key | |
+|---|---|
+| cursor up/down, left/right | move, a page at a time |
+| RETURN | play the video, or open the folder |
+| DEL or ← | the folder above |
+| L | loop on/off (off: back to the list at the end) |
+| Q, RUN/STOP or ESC | back to BASIC (`RUN` opens the menu again) |
+
+During playback **Space** pauses and any other key returns to the list. It
+works in 40 and 80 columns, needs ROM 920413 (the per-video player runs on
+others too) and keeps both players (Lossless and Cinema) in attic RAM at
+`$8000000-$802FFFF`. Folders and file headers come from Hyppo DOS: with the
+MEGA65's long file names switched off the list shows the short 8.3 names.
+macOS's `._` copies are left out.
+
 `acme -f cbm -DSDBENCH=1 -o SDBENCH.PRG player/juggle65.asm` builds a
 player that only reads the file through the same SD path, as fast as it
 goes, and prints the card's speed. Use it on any large file named
@@ -165,6 +191,7 @@ goes, and prints the card's speed. Use it on any large file named
 python3 tools/xemu_run.py MOVIE.JGL --build verify          # every frame's checksum on the MEGA65 side
 python3 tools/xemu_run.py MOVIE.JGL --build bench --throttle 0.742 --shots 4
 python3 tools/xemu_run.py MOVIE.JGL --build sdbench
+python3 tools/xemu_menu.py LOSSLESS.JGL CINEMA.JGL --sid SID.JGL   # the menu disk, driven by keys
 python3 -m unittest discover -s tests
 ```
 

@@ -191,6 +191,12 @@ enum Cmd {
         #[arg(long, alias = "codebook")]
         cinema: bool,
     },
+    /// Write the menu disk: one player that lists and plays every .JGL in its folder
+    Menu {
+        /// A .D81 disk image, or the bare program when the name ends in .PRG
+        #[arg(short, long, default_value = "JUGGLE65.D81")]
+        output: PathBuf,
+    },
     /// Put player PRG(s) on a D81 image
     D81 {
         output: PathBuf,
@@ -488,6 +494,16 @@ fn main() -> Result<()> {
             if cb {
                 println!("(Cinema player)");
             }
+            println!("{}", output.display());
+        }
+        Cmd::Menu { output } => {
+            let prg = output.extension().is_some_and(|e| e.eq_ignore_ascii_case("prg"));
+            let data = if prg {
+                jgl::player::MENU.to_vec()
+            } else {
+                jgl::player::menu_d81()?
+            };
+            std::fs::write(&output, data)?;
             println!("{}", output.display());
         }
         Cmd::D81 { output, files, label } => {

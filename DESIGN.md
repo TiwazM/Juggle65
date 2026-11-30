@@ -351,6 +351,43 @@ with the quantiser's output.
 * **Builds.** `VERIFY` checks every frame's checksum. `BENCH` writes a 16-byte record per
   frame to attic RAM. `THROTTLE` emulates a card of a given speed in Xemu. `SDBENCH`
   only streams the file and prints the speed.
+* **The menu** (`player/menu.asm`, `JUGGLE65.PRG` on `JUGGLE65.D81`). One program for
+  every video: the Lossless player at `$2001-$5EFF`, the menu and its logo at
+  `$6000-$7DFF`, the Cinema player stored at `$8000-$BEFF`, 40.7 KB in all. Both players are `UNIVERSAL=1` builds:
+  the BASIC line is `SYS $6000`, the KERNAL's SYS trampoline is looked for one return
+  address further up the stack (the menu calls the player with JSR from the top of its
+  own stack), errors are left in `$5F5E` for the menu to show instead of being printed,
+  and the end of the video either loops or returns, by a byte the menu writes after the
+  file name (`uloop`). Other builds are byte-identical to before. At its first start the
+  menu copies both players and a 16-bit sum of each to attic RAM (`$8002001`,
+  `$8012001`; mark `J65M` at `$8020000`), so its memory from `$8000` can then hold the
+  directory (224 entries of 64 bytes) and work areas. To play, it copies the
+  right player to `$2001` (by the header: version 3 with codec 1 is Cinema), checks its
+  sum, writes the name and loop byte and calls `$2020`. The player saves bank 0 above
+  `$6000` at its takeover and puts it back, so the menu and its lists survive playback,
+  SID tunes included. The menu runs under BASIC's SYS map (RAM to `$BFFF`, KERNAL at
+  `$E000`), prints through the KERNAL (40 or 80 columns; the C65 `SCREEN` call returns
+  the last column and row, not counts), reads keys with GETIN and uses no zero page.
+  Hyppo DOS: `opendir`/`readdir`/`closedir` list a folder (the entry is copied to a page
+  that must be `$00-$7E`; `$7F` is refused), `setname`/`findfile`/`chdir` change folder,
+  `openfile`/`readfile` read a header. At the start it walks up with `..`, finding each
+  folder's name in its parent by first cluster, to show the full path, and comes back
+  down by name. Hyppo traps and its DMA jobs leave BASIC's DMA list address as it was.
+  The hardware multiplier's output follows its inputs at once: copy it before writing
+  them again.
+  Its look: while it is on the screen it sets palette entries 3, 8, 10, 11, 12 and 15
+  of the text palette bank (deep blue background and border in entries `$3E`/`$3F`, a
+  gold selection bar, which is reversed text in colour 8) and shows the app's logo,
+  64 × 64, as four 16-colour sprites (4-7, 16 pixels wide with 8 bytes a row,
+  extended height 64, 16-bit sprite pointers; sprite n takes its colours from palette
+  entries n × 16 to n × 16 + 15 and leaves pixel value 0 transparent, so each 16-pixel
+  strip has 15 colours of its own). `tools/menu_logo.py` makes `player/menu_logo.bin`
+  from the app icon (k-means per strip, a little more saturation). The list rows
+  beside the logo end at three quarters of the width. Entries `0-$7F` and the VIC
+  registers it changes are saved first and put back when it quits. The player keeps
+  the palette through a video, but its return through the VIC-II hot registers resets
+  the sprite pointer address, so the menu sets its sprites again afterwards. The
+  pointer table is 16-byte aligned (Xemu, at least, ignores the low 4 bits).
 
 ## Verification (Xemu, xemu-mcp build with R6-accurate CPU and DMA timing)
 
@@ -367,6 +404,7 @@ with the quantiser's output.
 | SID | play routine called exactly 100 times in 100 PAL frames |
 | real user path | MOUNT the D81, DLOAD, RUN: finds the video next to the image and plays |
 | missing file | prints "JUGGLE65: VIDEO FILE NOT FOUND IN THIS DIRECTORY", back to BASIC |
+| menu disk (`tools/xemu_menu.py`) | started by CHDIR, MOUNT, DLOAD, RUN from a sub-folder: full path found; folders up and down, long names, `._` and other files hidden; Lossless, Cinema and SID videos play and return at the end or on a key; loop on restarts; a file cut short shows the player's error, a non-video is refused; Q to BASIC, RUN again, 40 columns, DIR afterwards: 24 checks |
 
 ## Benchmarks
 
@@ -509,6 +547,9 @@ card's `JUGGLE65` folder).
   `mega65-template.cfg` (an error dialog); the harness runs one at a time.
 
 ## Limits, and what to check on a real MEGA65
+
+* The menu disk has run in Xemu only, not yet on an R6; Xemu has long file names on,
+  so the 8.3 listing (long names off) is untested.
 
 * Card speed: streams are encoded for 0.66 MB/s by default (`--sd-rate`), a little under
   the 0.69–0.77 MB/s an R6 delivers during playback with the current core. Run the `SDBENCH` build to measure a card; a

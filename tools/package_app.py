@@ -46,6 +46,11 @@ The app writes NAME.JGL (the video), NAME.PRG (the player) and NAME.D81 (a
 disk image holding the player).  Copy the .JGL and .D81 into the same folder
 on the MEGA65's SD card, then: MOUNT "NAME.D81", DLOAD "NAME", RUN.
 
+JUGGLE65.D81 is the menu disk, one player for all your videos: copy it into a
+folder of .JGL files on the SD card, then MOUNT "JUGGLE65.D81",
+DLOAD "JUGGLE65", RUN.  It lists the videos there and in sub-folders (cursor
+keys, RETURN plays, DEL goes up a folder, L loops, Q quits).
+
 Two picture codecs: Lossless (exact frames) and Cinema (smaller files, a
 softer picture); each file gets the player for its codec.
 
@@ -83,6 +88,14 @@ def licences(ffdir, dest):
                 shutil.copy(p, os.path.join(dest, target))
 
 
+def menu_disk(dest):
+    """JUGGLE65.D81, the menu disk (the same image `juggle65 menu` writes)."""
+    sys.path.insert(0, ROOT)
+    from jgl.d81 import make_d81
+    make_d81(os.path.join(dest, "JUGGLE65.D81"),
+             [os.path.join(ROOT, "rust", "jgl", "players", "JUGGLE65.PRG")])
+
+
 def make_exec(p):
     os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
@@ -117,6 +130,9 @@ def macos(a, ver, stage):
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", app], check=True)
     out = os.path.join(a.out, f"Juggle65-{ver}-macos-{a.arch}.zip")
     subprocess.run(["ditto", "-c", "-k", "--keepParent", app, out], check=True)
+    menu_disk(stage)                                    # beside the app in the zip
+    with zipfile.ZipFile(out, "a", zipfile.ZIP_DEFLATED) as z:
+        z.write(os.path.join(stage, "JUGGLE65.D81"), "JUGGLE65.D81")
     return out
 
 
@@ -128,6 +144,7 @@ def windows(a, ver, stage):
     for t in ("ffmpeg.exe", "ffprobe.exe"):
         shutil.copy(find(a.ffmpeg, t), os.path.join(d, t))
     licences(a.ffmpeg, d)
+    menu_disk(d)
     with open(os.path.join(d, "README.txt"), "w", newline="\r\n") as f:
         f.write(README.format(ver=ver, app="Juggle65-App.exe", cli="juggle65.exe"))
     out = os.path.join(a.out, f"Juggle65-{ver}-windows-{a.arch}.zip")
@@ -150,6 +167,7 @@ def linux(a, ver, stage):
         make_exec(os.path.join(d, t))
     licences(a.ffmpeg, d)
     shutil.copy(os.path.join(ASSETS, "juggle65.png"), os.path.join(d, "juggle65.png"))
+    menu_disk(d)
     with open(os.path.join(d, "juggle65.desktop"), "w") as f:
         f.write(DESKTOP)
     with open(os.path.join(d, "README.txt"), "w") as f:
