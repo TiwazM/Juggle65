@@ -353,7 +353,7 @@ with the quantiser's output.
   only streams the file and prints the speed.
 * **The menu** (`player/menu.asm`, `JUGGLE65.PRG` on `JUGGLE65.D81`). One program for
   every video: the Lossless player at `$2001-$5EFF`, the menu and its logo at
-  `$6000-$7DFF`, the Cinema player stored at `$8000-$BEFF`, 40.7 KB in all. Both players are `UNIVERSAL=1` builds:
+  `$6000-$7FFF`, the Cinema player stored at `$8000-$BEFF`, 40.7 KB in all. Both players are `UNIVERSAL=1` builds:
   the BASIC line is `SYS $6000`, the KERNAL's SYS trampoline is looked for one return
   address further up the stack (the menu calls the player with JSR from the top of its
   own stack), errors are left in `$5F5E` for the menu to show instead of being printed,
@@ -388,6 +388,17 @@ with the quantiser's output.
   the palette through a video, but its return through the VIC-II hot registers resets
   the sprite pointer address, so the menu sets its sprites again afterwards. The
   pointer table is 16-byte aligned (Xemu, at least, ignores the low 4 bits).
+  **V** switches the screen between PAL and NTSC from the menu, with the values the
+  freezer's video switch uses (PAL: `$D06F`=0, `$D072`=0, borders `$D048`=`$68`,
+  `$D04A`=`$F8`, text `$D04E`=`$68`; NTSC: `$D06F`=`$87`, `$D072`=`$18`, `$2A`,
+  `$B9`, `$2A`; CIA time of day at 50 or 60 Hz), keeping `$D058` (writing `$D06F`
+  resets it). The monitor catches up while the list is on the screen; the player
+  then finds the machine in the video's standard and does not switch, so picture and
+  sound start together. The player puts back the standard it found, so the menu's
+  choice holds between videos; quitting restores BASIC's. Hyppo's transfer page is
+  `$5F00`, the player's base page (free while the menu runs; Hyppo takes only pages
+  `$00-$7E`, and the menu reads the player's error code there before it next uses
+  the page).
 
 ## Verification (Xemu, xemu-mcp build with R6-accurate CPU and DMA timing)
 
@@ -404,7 +415,7 @@ with the quantiser's output.
 | SID | play routine called exactly 100 times in 100 PAL frames |
 | real user path | MOUNT the D81, DLOAD, RUN: finds the video next to the image and plays |
 | missing file | prints "JUGGLE65: VIDEO FILE NOT FOUND IN THIS DIRECTORY", back to BASIC |
-| menu disk (`tools/xemu_menu.py`) | started by CHDIR, MOUNT, DLOAD, RUN from a sub-folder: full path found; folders up and down, long names, `._` and other files hidden; Lossless, Cinema and SID videos play and return at the end or on a key; loop on restarts; a file cut short shows the player's error, a non-video is refused; Q to BASIC, RUN again, 40 columns, DIR afterwards: 24 checks |
+| menu disk (`tools/xemu_menu.py`) | started by CHDIR, MOUNT, DLOAD, RUN from a sub-folder: full path found; folders up and down, long names, `._` and other files hidden; Lossless, Cinema and SID videos play and return at the end or on a key; loop on restarts; a file cut short shows the player's error, a non-video is refused; V switches PAL/NTSC, a PAL video played from NTSC leaves the screen NTSC, Q restores BASIC's standard; Q to BASIC, RUN again, 40 columns, DIR afterwards: 28 checks |
 
 ## Benchmarks
 

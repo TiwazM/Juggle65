@@ -7,8 +7,8 @@ Builds a card with videos in the root and in folders (plus a macOS "._" file,
 a text file, a file that is not a video and one cut short), starts the menu
 the way a user does (CHDIR into a folder, MOUNT, DLOAD, RUN) and drives it
 with keys through m65rs: browsing, both codecs, the end of a video, a key
-during playback, loop on, errors, folders up and down, quitting and RUN
-again, 40 columns.  Checks read the text screen.  Exit status 1 if a check
+during playback, loop on, errors, folders up and down, V (PAL/NTSC),
+quitting and RUN again, 40 columns.  Checks read the text screen.  Exit status 1 if a check
 fails.  Screenshots and the card go to out/xemu/menu.
 """
 import argparse
@@ -133,6 +133,12 @@ def main():
         check("VIDEOS/" in s and "CINEMA.JGL" in s and "TRUNC.JGL" in s, "the root folder")
         check("._" not in s and "NOTES" not in s, "the ._ file and the text file are hidden")
         shot("root")
+        check(s.splitlines()[0].rstrip().endswith("PAL"), "the title shows the screen standard (PAL)")
+        key("v", 2)                                     # V: to NTSC
+        s = screen()
+        check(s.splitlines()[0].rstrip().endswith("NTSC") and "CINEMA.JGL" in s,
+              "V: NTSC, and the list is drawn again")
+        shot("ntsc")
         key("~D")
         key("~D", 1.5)                                  # CINEMA (VIDEOS/ was selected)
         s = screen()
@@ -141,6 +147,8 @@ def main():
         key("~M", 0.2)
         check(playing(), "the Cinema video plays")
         check(back_in_menu(), "back after the Cinema video")
+        check(screen().splitlines()[0].rstrip().endswith("NTSC"),
+              "the PAL video switched for itself and the screen is NTSC again after it")
         key("~D", 1.5)                                  # LOSSLESS
         check("LOSSLESS" in screen().split("━")[-1], "info line for a Lossless file")
         key("l")
@@ -170,6 +178,8 @@ def main():
         expect("NOT A JUGGLE65", "a file that is not a video is refused")
         key("q", 2)
         expect("READY.", "Q: back to BASIC")
+        key("print peek(53359)~M", 2)                   # $D06F
+        check("\n 0" in screen(), "BASIC is back in PAL after the menu was left in NTSC")
         key("run~M", 4)
         expect("RETURN:PLAY", "RUN opens the menu again")
         key("q", 2)

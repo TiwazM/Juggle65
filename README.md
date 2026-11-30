@@ -171,9 +171,17 @@ rate, PAL/NTSC, codec and sound, beside the Juggle65 logo:
 | RETURN | play the video, or open the folder |
 | DEL or ← | the folder above |
 | L | loop on/off (off: back to the list at the end) |
+| V | switch the screen between PAL and NTSC |
 | Q, RUN/STOP or ESC | back to BASIC (`RUN` opens the menu again) |
 
-During playback **Space** pauses and any other key returns to the list. It
+During playback **Space** pauses and any other key returns to the list.
+The title line shows the loop setting and whether the screen is PAL or NTSC;
+a video's standard shows in red when the screen is in the other one. A
+video switches the screen to its own standard while it plays, and some
+monitors take a moment to follow, so the first second can be black while the
+sound already plays: press **V** first, wait until the menu is back on your
+monitor, then start the video, and it starts with no switch. Quitting puts
+BASIC's own standard back. It
 works in 40 and 80 columns, needs ROM 920413 (the per-video player runs on
 others too) and keeps both players (Lossless and Cinema) in attic RAM at
 `$8000000-$802FFFF`. Folders and file headers come from Hyppo DOS: with the

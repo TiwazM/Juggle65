@@ -4,7 +4,7 @@
 ; JUGGLE65.PRG, assembled by tools/export_players.py (jgl/player.py build_menu):
 ;   $2001-$5EFF  the Lossless player (juggle65.asm, UNIVERSAL=1: its BASIC line
 ;                is SYS $6000, so RUN opens the menu again after quitting it)
-;   $6000-$7DFF  this menu, with its logo (tools/menu_logo.py -> menu_logo.bin)
+;   $6000-$7FFF  this menu, with its logo (tools/menu_logo.py -> menu_logo.bin)
 ;   $8000-$BEFF  the Cinema player (UNIVERSAL=1, CODEBOOK=1)
 ; At the first start both players go to attic RAM ($8002001, $8012001).  To
 ; play a file the menu copies the matching one to $2001, writes the file name
@@ -27,7 +27,9 @@ IMG_B   = $8000         ; the Cinema player inside the loaded PRG, until stashed
 IMG_LEN = $3f00         ; a player image: $2001-$5F00 (whole pages)
 PLAYER  = $2020         ; its entry
 ERRC    = $5f5e         ; its error code (base page $5F00 + $5E)
-XF      = $7e00         ; Hyppo transfer page: names and directory entries (Hyppo takes $00-$7E)
+XF      = $5f00         ; Hyppo transfer page: names and directory entries (Hyppo takes pages
+                        ; $00-$7E; this is the player's base page, which it clears at its start;
+                        ; ERRC is read before the menu uses XF again)
 ; work areas, over the Cinema image once it is in attic RAM
 ENT     = $8000         ; directory entries, 64 bytes: type, name, zeros
 MAXENT  = 224           ; (to $B7FF)
@@ -250,6 +252,10 @@ main_loop:
     beq .loop
     cmp #$cc
     beq .loop
+    cmp #$56                ; V: switch the screen between PAL and NTSC
+    beq .video
+    cmp #$d6
+    beq .video
     cmp #$51                ; Q, run/stop, escape: back to BASIC
     beq .quit
     cmp #$d1
@@ -272,8 +278,17 @@ main_loop:
     jsr leave
     jmp main_loop
 
+.video:
+    jsr toggle_mode
+    jmp main_loop
+
 .quit:
-    jsr theme_off
+    lda $d06f               ; BASIC's PAL/NTSC back, if V changed it
+    eor mode0
+    bpl +
+    lda mode0
+    jsr set_mode
++   jsr theme_off
     lda fgcode
     jsr CHROUT
     lda #P_CLR
@@ -1143,6 +1158,8 @@ err_msg:                    ; the player's error code
 ; =============================================================================
 !zone screen
 screen_init:
+    lda $d06f               ; BASIC's PAL/NTSC
+    sta mode0
     lda #P_UPPER
     jsr CHROUT
     lda #P_HOME             ; (twice: no window)
@@ -1308,6 +1325,80 @@ theme_apply:
 .b:  !byte 0
 .b2: !byte 0
 
+; V: the other display standard.  Switching here, while the list is on the
+; screen, lets the monitor catch up before a video starts: the player then
+; finds the machine in the video's standard already and does not switch.
+toggle_mode:
+    lda $d06f
+    eor #$80
+    and #$80                ; the other standard
+    sta .other
+    lda mode0               ; BASIC's own value when it was that one
+    and #$80
+    cmp .other
+    bne +
+    lda mode0
+    bra ++
++   lda .other
+    beq ++                  ; PAL: $00
+    lda #$87                ; NTSC: $87 (both as the freezer's V sets them)
+++  jsr set_mode
+    jmp theme_apply         ; (the logo's sprites again)
+.other: !byte 0
+
+; $D06F = A, with the borders, text position, sprite Y adjustment and CIA
+; time-of-day rate of that standard, as the freezer's video switch sets them;
+; the row length ($D058) is kept (writing $D06F resets it, says Hyppo)
+set_mode:
+    sta .val
+    lda $d058
+    sta .step
+    lda $d059
+    sta .step+1
+    lda .val
+    sta $d06f
+    bmi .ntsc
+    lda #$00
+    sta $d072
+    lda #$68
+    sta $d048
+    sta $d04e
+    lda #$f8
+    sta $d04a
+    lda #$80                ; time of day at 50 Hz
+    tsb $dc0e
+    tsb $dd0e
+    bra .common
+.ntsc:
+    lda #$18
+    sta $d072
+    lda #$2a
+    sta $d048
+    sta $d04e
+    lda #$b9
+    sta $d04a
+    lda #$80                ; at 60 Hz
+    trb $dc0e
+    trb $dd0e
+.common:
+    lda $d049
+    and #$f0
+    sta $d049
+    lda $d04b
+    and #$f0
+    ora #$01
+    sta $d04b
+    lda $d04f
+    and #$f0
+    sta $d04f
+    lda .step
+    sta $d058
+    lda .step+1
+    sta $d059
+    rts
+.val:  !byte 0
+.step: !word 0
+
 theme_off:                  ; BASIC's colours, palette and sprites back
     lda #$f0
     trb $d015
@@ -1338,7 +1429,28 @@ draw:
     lda #P_DIM
     jsr ctl
     +PRINT txt_sub
-    jsr line_end
+-   lda col                 ; the settings, right-aligned (14 characters)
+    clc
+    adc #14
+    cmp width
+    bcs +
+    lda #' '
+    jsr out
+    bra -
++   +PRINT txt_loop
+    bit loop
+    bmi +
+    +PRINT txt_off
+    bra ++
++   +PRINT txt_on
+++  lda #P_INFO
+    jsr ctl
+    bit $d06f
+    bmi +
+    +PRINT txt_pal2
+    bra ++
++   +PRINT txt_ntsc2
+++  jsr line_end
     ldx #1                  ; the folder
     jsr line_begin
     lda #P_DIM
@@ -1452,13 +1564,12 @@ draw:
     jmp line_end
 +   lda #P_DIM
     jsr ctl
-    +PRINT txt_keys
-    bit loop
-    bmi +
-    +PRINT txt_off
-    bra ++
-+   +PRINT txt_on
-++  +PRINT txt_keys2
+    lda cols
+    cmp #60
+    bcc +
+    +PRINT txt_keys80
+    jmp line_end
++   +PRINT txt_keys40
     jmp line_end
 .r:  !byte 0
 .i:  !byte 0
@@ -1514,15 +1625,29 @@ draw_info:                  ; three lines about the selected entry
     jsr print_length
     +PRINT txt_gap
     jsr print_fps
+    lda HBUF+5              ; the video's standard: coral when the screen
+    and #$20                ; is in the other one (V switches it)
+    beq .notn
+    bit $d06f
+    bmi +
+    lda #P_ERR
+    jsr ctl
++   +PRINT txt_ntsc
+    lda #P_INFO
+    jsr ctl
+.notn:
     lda HBUF+5
-    and #$20
-    beq +
-    +PRINT txt_ntsc
-+   lda HBUF+5
     and #$40
-    beq +
-    +PRINT txt_pal
-+   +PRINT txt_gap
+    beq .notp
+    bit $d06f
+    bpl +
+    lda #P_ERR
+    jsr ctl
++   +PRINT txt_pal
+    lda #P_INFO
+    jsr ctl
+.notp:
+    +PRINT txt_gap
     lda icodec
     beq +
     +PRINT txt_cinema
@@ -1943,10 +2068,13 @@ colcodes:   !byte $90, $05, $1c, $9f, $9c, $1e, $1f, $9e
 txt_title:  !pet " juggle65", 0
 txt_sub:    !pet "  video player", 0
 txt_empty:  !pet " (no videos or folders here)", 0
-txt_keys:   !pet "return:play del:back l:loop ", 0
+txt_keys40: !pet "return:play del:up l:loop v:mode q:quit", 0
+txt_keys80: !pet "return:play  del:folder above  l:loop on/off  v:switch pal/ntsc  q:quit", 0
+txt_loop:   !pet "loop ", 0
 txt_on:     !pet "on ", 0
 txt_off:    !pet "off", 0
-txt_keys2:  !pet " q:quit", 0
+txt_pal2:   !pet "  pal ", 0
+txt_ntsc2:  !pet "  ntsc", 0
 txt_parent: !pet "the folder above", 0
 txt_folder: !pet "a folder", 0
 txt_gap:    !pet "  ", 0
@@ -2004,6 +2132,7 @@ zbot:       !byte 0
 lrows:      !byte 0         ; rows of the list
 col:        !byte 0
 fgcode:     !byte $05       ; PETSCII code of BASIC's text colour
+mode0:      !byte 0         ; BASIC's $D06F (PAL/NTSC)
 loop:       !byte 0         ; $80: start the video again at its end
 nent:       !byte 0
 sel:        !byte 0
@@ -2075,7 +2204,7 @@ sprptr:     !word 0, 0, 0, 0
 logo:       !binary "menu_logo.bin"     ; 4 sprites of 16 x 64, then their palettes
 logo_pal = logo + 2048
 
-!if * > XF { !error "the menu runs into its Hyppo transfer page" }
+!if * > IMG_B { !error "the menu runs into the Cinema player" }
 !fill IMG_B - *, 0
 !binary "u1.prg",,2
 !if * > IMG_B + IMG_LEN { !error "the Cinema player is too long" }
