@@ -559,8 +559,10 @@ card's `JUGGLE65` folder).
 
 ## Limits, and what to check on a real MEGA65
 
-* The menu disk has run in Xemu only, not yet on an R6; Xemu has long file names on,
-  so the 8.3 listing (long names off) is untested.
+* The menu disk ran on an R6 (MegaGus 1.2 core, ROM 920413, NTSC, long file names on):
+  the card's root listed with folders and long names, the logo, the info line with a
+  PAL video's standard in coral on the NTSC screen, V switching the screen, and several
+  videos played one after another. The 8.3 listing (long names off) is untested.
 
 * Card speed: streams are encoded for 0.66 MB/s by default (`--sd-rate`), a little under
   the 0.69–0.77 MB/s an R6 delivers during playback with the current core. Run the `SDBENCH` build to measure a card; a

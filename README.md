@@ -158,7 +158,7 @@ python3 juggle65.py player --bench ...         # per-frame timings to attic RAM 
 
 ### The menu disk
 
-`JUGGLE65.D81` (in the downloads, from the app's **Save the menu disk**, or
+`JUGGLE65.D81` (since 0.2.0; in the downloads, from the app's **Save the menu disk**, or
 `juggle65 menu -o JUGGLE65.D81`) plays any `.JGL`, so a video needs no player
 of its own. Copy it into a folder of videos on the SD card, then
 `MOUNT "JUGGLE65.D81"`, `DLOAD "JUGGLE65"`, `RUN`. It lists the `.JGL` files
