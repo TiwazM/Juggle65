@@ -3,8 +3,9 @@ resolver = "2"
 members = ["jgl", "cli", "gui"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
+license = "MIT"
 repository = "https://github.com/TiwazM/Juggle65"
 
 [workspace.dependencies]

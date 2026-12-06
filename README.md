@@ -212,6 +212,24 @@ reads are instant). `--fragment N` splits the file into about N+1 pieces on
 the card. Only one Xemu runs at a time: several starting together collide on
 Xemu's shared `mega65-template.cfg`.
 
+## Licence
+
+Juggle65 is free software under the [MIT licence](LICENSE).
+
+**The players are free to share.** The MEGA65 player programs that Juggle65
+writes or ships (the `.PRG` files and the `.D81` disk images holding them,
+including the menu disk `JUGGLE65.D81`) may also be used, copied and shared by
+anyone, for any purpose, with no conditions: no copyright notice or licence
+text has to go with them. They come without warranty, like the rest. Juggle65
+claims no rights in the videos you make with it.
+
+The downloads also contain FFmpeg (LGPL) with the dav1d decoder (BSD), and
+Rust libraries and fonts under their own licences; the texts are in
+`FFMPEG-LICENSE.txt` and `THIRD-PARTY-LICENSES.txt` in each download.
+
+Thanks to the [MEGA65 project](https://github.com/MEGA65): the register values
+for the menu's PAL/NTSC switch are the ones its freeze menu uses.
+
 ## A Tribute to the Juggler
 
 A big thank you to Eric Graham, whose groundbreaking Amiga Juggler, released in November 1986, inspired this project.

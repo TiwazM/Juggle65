@@ -17,6 +17,8 @@ import sys
 import tarfile
 import zipfile
 
+import third_party
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 ASSETS = os.path.join(ROOT, "rust", "gui", "assets")   # icons, from tools/logo/render_logo.py --export
@@ -49,14 +51,22 @@ on the MEGA65's SD card, then: MOUNT "NAME.D81", DLOAD "NAME", RUN.
 JUGGLE65.D81 is the menu disk, one player for all your videos: copy it into a
 folder of .JGL files on the SD card, then MOUNT "JUGGLE65.D81",
 DLOAD "JUGGLE65", RUN.  It lists the videos there and in sub-folders (cursor
-keys, RETURN plays, DEL goes up a folder, L loops, Q quits).
+keys, RETURN plays, DEL goes up a folder, L loops, V switches the screen
+between PAL and NTSC, Q quits).
 
 Two picture codecs: Lossless (exact frames) and Cinema (smaller files, a
 softer picture); each file gets the player for its codec.
 
+Juggle65 is under the MIT licence (LICENSE.txt).  The MEGA65 players it writes
+or ships (the .PRG files and the .D81 disk images holding them, including
+JUGGLE65.D81) may also be used, copied and shared by anyone, for any purpose,
+with no conditions and no licence text; they come without warranty.  Juggle65
+claims no rights in the videos you make with it.
+
 FFmpeg (ffmpeg, ffprobe) is included to read videos; it is licensed under the
 LGPL, and the dav1d AV1 decoder inside it under the BSD 2-clause licence (see
-FFMPEG-LICENSE.txt; source: FFMPEG-SOURCE.txt).
+FFMPEG-LICENSE.txt; source: FFMPEG-SOURCE.txt).  The Rust libraries and fonts
+inside the app have their own licences (THIRD-PARTY-LICENSES.txt).
 https://github.com/TiwazM/Juggle65
 """
 
@@ -79,7 +89,15 @@ change Exec= in juggle65.desktop to the full path of juggle65-app), then
 """
 
 
-def licences(ffdir, dest):
+TARGETS = {"macos": "{arch}-apple-darwin", "windows": "{arch}-pc-windows-msvc", "linux": "{arch}-unknown-linux-gnu"}
+
+
+def licences(a, dest):
+    """Juggle65's licence, the Rust libraries' and FFmpeg's."""
+    shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(dest, "LICENSE.txt"))
+    arch = {"arm64": "aarch64"}.get(a.arch, a.arch)
+    third_party.write(os.path.join(dest, "THIRD-PARTY-LICENSES.txt"), TARGETS[a.os].format(arch=arch))
+    ffdir = a.ffmpeg
     for name in ("FFMPEG-LICENSE.txt", "FFMPEG-SOURCE.txt", "LICENSE.txt", "COPYING.LGPLv2.1", "LICENSE"):
         p = os.path.join(ffdir, name)
         if os.path.isfile(p):
@@ -113,7 +131,7 @@ def macos(a, ver, stage):
     for p in (os.path.join(macos_dir, "Juggle65"), os.path.join(macos_dir, "juggle65-cli"),
               os.path.join(res, "ffmpeg"), os.path.join(res, "ffprobe")):
         make_exec(p)
-    licences(a.ffmpeg, res)
+    licences(a, res)
     shutil.copy(os.path.join(ASSETS, "juggle65.icns"), os.path.join(res, "Juggle65.icns"))
     with open(os.path.join(res, "README.txt"), "w") as f:
         f.write(README.format(ver=ver, app="Juggle65.app", cli="Juggle65.app/Contents/MacOS/juggle65-cli"))
@@ -143,7 +161,7 @@ def windows(a, ver, stage):
     shutil.copy(os.path.join(a.bin, "juggle65.exe"), os.path.join(d, "juggle65.exe"))
     for t in ("ffmpeg.exe", "ffprobe.exe"):
         shutil.copy(find(a.ffmpeg, t), os.path.join(d, t))
-    licences(a.ffmpeg, d)
+    licences(a, d)
     menu_disk(d)
     with open(os.path.join(d, "README.txt"), "w", newline="\r\n") as f:
         f.write(README.format(ver=ver, app="Juggle65-App.exe", cli="juggle65.exe"))
@@ -165,7 +183,7 @@ def linux(a, ver, stage):
     for t in ("ffmpeg", "ffprobe"):
         shutil.copy(find(a.ffmpeg, t), os.path.join(d, t))
         make_exec(os.path.join(d, t))
-    licences(a.ffmpeg, d)
+    licences(a, d)
     shutil.copy(os.path.join(ASSETS, "juggle65.png"), os.path.join(d, "juggle65.png"))
     menu_disk(d)
     with open(os.path.join(d, "juggle65.desktop"), "w") as f:

@@ -9,7 +9,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths: ["rust/**", "player/**", "tools/package_app.py", "tools/build_ffmpeg.sh", "tools/export_players.py", ".github/workflows/app.yml"]
+    paths: ["rust/**", "player/**", "LICENSE", "tools/package_app.py", "tools/third_party.py", "tools/build_ffmpeg.sh", "tools/export_players.py", ".github/workflows/app.yml"]
   pull_request:
     paths: ["rust/**", "player/**", "tools/build_ffmpeg.sh", ".github/workflows/app.yml"]
   workflow_dispatch:
@@ -133,6 +133,8 @@ jobs:
           "$CLI" encode clip.avi -o CB.JGL --codec cinema --checksums --d81
           "$CLI" verify CB.JGL
           "$CLI" encode clip.avi -o SLOW.JGL --fps 16.67 --no-audio
+          grep -q "MIT License" "$DIR/LICENSE.txt"
+          grep -q "SIL OPEN FONT LICENSE" "$DIR/THIRD-PARTY-LICENSES.txt"
           "$CLI" menu -o MENU.D81
           cmp MENU.D81 "$MENU"        # the menu disk in the archive is the one the tool writes
           ls -la

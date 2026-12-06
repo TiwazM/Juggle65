@@ -3,6 +3,7 @@ name = "juggle65-app"
 description = "Juggle65 encoder app"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "juggle65-app"

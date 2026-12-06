@@ -3,6 +3,7 @@ name = "juggle65"
 description = "Juggle65 command-line encoder"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "juggle65"

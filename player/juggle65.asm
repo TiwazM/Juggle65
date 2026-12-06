@@ -1,6 +1,9 @@
 ; =============================================================================
 ; JUGGLE65 - player for Juggle65 lossless video streams on a stock MEGA65
 ;
+; MIT licence (see LICENSE); the assembled players may be shared with no
+; conditions (see Licence in README.md).
+;
 ;   acme -f cbm -o juggle65.prg [-DBENCH=1] [-DVERIFY=1] [-DTHROTTLE=n] [-DCODEBOOK=1] juggle65.asm
 ;
 ; CODEBOOK=1 builds the player for the codebook codec (format version 3): the

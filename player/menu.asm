@@ -1,6 +1,9 @@
 ; =============================================================================
 ; Juggle65 menu: lists the .JGL files of an SD card folder and plays them.
 ;
+; MIT licence (see LICENSE); the assembled menu may be shared with no
+; conditions (see Licence in README.md).
+;
 ; JUGGLE65.PRG, assembled by tools/export_players.py (jgl/player.py build_menu):
 ;   $2001-$5EFF  the Lossless player (juggle65.asm, UNIVERSAL=1: its BASIC line
 ;                is SYS $6000, so RUN opens the menu again after quitting it)

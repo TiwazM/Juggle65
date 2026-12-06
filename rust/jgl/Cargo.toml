@@ -3,6 +3,7 @@ name = "jgl"
 description = "Juggle65 encoder library: lossless 320x200x256 video for the stock MEGA65"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 serde.workspace = true
